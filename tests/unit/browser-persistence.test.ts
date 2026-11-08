@@ -57,15 +57,21 @@ describe("browser persistence", () => {
     expect(parseSoftState(JSON.stringify({ format: "75-soft-backup", version: 1, state }))).toBeNull();
   });
 
-  it("preserves legacy rest-day settings and existing logs during import", () => {
+  it("preserves legacy rest-day and skip fields during import", () => {
     const state = createInitialState();
+    state.settings.active = true;
+    state.settings.startDate = "2026-11-01";
+    state.settings.skipsEnabled = true;
+    state.settings.skipAllowance = 1;
+    state.settings.skipScope = "het";
     state.settings.restDay = "vasárnap";
-    state.logs["2026-11-01"] = { restDay: true, water: 2 };
+    state.logs["2026-11-01"] = { restDay: true, water: 2, skips: ["water"] };
 
     const imported = parseSoftState(serializeSoftState(state));
 
     expect(imported?.settings.restDay).toBe("vasárnap");
-    expect(imported?.logs["2026-11-01"]).toEqual({ restDay: true, water: 2 });
+    expect(imported?.settings.skipAllowance).toBe(1);
+    expect(imported?.logs["2026-11-01"]).toEqual({ restDay: true, water: 2, skips: ["water"] });
   });
 
   it("normalizes duplicate imported rest days to one per calendar week", () => {

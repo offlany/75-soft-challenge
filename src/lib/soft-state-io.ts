@@ -117,10 +117,10 @@ function normalizeSettings(value: unknown, initial: ChallengeSettings): Challeng
   const waterTarget = readNumber(value, "waterTarget", initial.waterTarget, Number.MIN_VALUE);
   const pictureInterval = readInteger(value, "pictureInterval", initial.pictureInterval, 1);
   const includeDayOnePicture = readBoolean(value, "includeDayOnePicture", initial.includeDayOnePicture);
-  const skipsEnabled = readBoolean(value, "skipsEnabled", initial.skipsEnabled);
-  const skipAllowance = readInteger(value, "skipAllowance", initial.skipAllowance, 0);
-  const skipScope = readString(value, "skipScope", initial.skipScope);
-  const restDay = readString(value, "restDay", initial.restDay);
+  const skipsEnabled = "skipsEnabled" in value ? readBoolean(value, "skipsEnabled") : undefined;
+  const skipAllowance = "skipAllowance" in value ? readInteger(value, "skipAllowance", undefined, 0) : undefined;
+  const skipScope = "skipScope" in value ? readString(value, "skipScope") : undefined;
+  const restDay = "restDay" in value ? readString(value, "restDay") : undefined;
   const habitsValue = value.habits;
   const habits = habitsValue === undefined ? initial.habits : isRecord(habitsValue) ? trackedHabits.reduce<Record<string, boolean> | null>((result, habit) => {
     if (!result) return null;
@@ -130,8 +130,8 @@ function normalizeSettings(value: unknown, initial: ChallengeSettings): Challeng
     return result;
   }, {}) : null;
   const customHabits = normalizeCustomHabits(value.customHabits);
-  if (active === null || startDate === null || !isDateString(startDate, true) || startTime === null || !isTimeString(startTime) || waterTarget === null || pictureInterval === null || includeDayOnePicture === null || skipsEnabled === null || skipAllowance === null || (skipScope !== "het" && skipScope !== "kihivas") || restDay === null || habits === null || customHabits === null) return null;
-  return { active, startDate, startTime, waterTarget, pictureInterval, includeDayOnePicture, skipsEnabled, skipAllowance, skipScope, restDay, habits: habits as ChallengeSettings["habits"], customHabits };
+  if (active === null || startDate === null || !isDateString(startDate, true) || startTime === null || !isTimeString(startTime) || waterTarget === null || pictureInterval === null || includeDayOnePicture === null || skipsEnabled === null || skipAllowance === null || restDay === null || (skipScope !== undefined && skipScope !== "het" && skipScope !== "kihivas") || habits === null || customHabits === null) return null;
+  return { active, startDate, startTime, waterTarget, pictureInterval, includeDayOnePicture, ...(skipsEnabled === undefined ? {} : { skipsEnabled }), ...(skipAllowance === undefined ? {} : { skipAllowance }), ...(skipScope === undefined ? {} : { skipScope: skipScope as ChallengeSettings["skipScope"] }), ...(restDay === undefined ? {} : { restDay }), habits: habits as ChallengeSettings["habits"], customHabits };
 }
 
 function normalizeDayLog(value: unknown): DayLog | null {

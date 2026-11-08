@@ -51,12 +51,12 @@ export type ChallengeSettings = {
   waterTarget: number;
   pictureInterval: number;
   includeDayOnePicture: boolean;
-  skipsEnabled: boolean;
-  skipAllowance: number;
-  skipScope: "het" | "kihivas";
-  restDay: string;
   habits: Record<HabitId, boolean>;
   customHabits: CustomHabit[];
+  skipsEnabled?: boolean;
+  skipAllowance?: number;
+  skipScope?: "het" | "kihivas";
+  restDay?: string;
 };
 
 export type DayLog = {
@@ -194,10 +194,6 @@ export const createInitialState = (): SoftState => ({
     waterTarget: 3,
     pictureInterval: 5,
     includeDayOnePicture: true,
-    skipsEnabled: true,
-    skipAllowance: 1,
-    skipScope: "het",
-    restDay: "",
     habits: { movement: true, reading: true, water: true, mindful: true },
     customHabits: []
   },
@@ -326,8 +322,7 @@ export function normalizeDayLogPatch(patch: Partial<DayLog>): Partial<DayLog> {
 
 export function isDayHabitComplete(habit: HabitId, log: DayLog | undefined, settings: ChallengeSettings): boolean {
   if (!settings.habits[habit]) return true;
-  if (log?.skips?.includes(habit)) return false;
-  if (habit === "movement") return (log?.exerciseMinutes ?? 0) >= 30 || Boolean(log?.restDay);
+  if (habit === "movement") return (log?.exerciseMinutes ?? 0) >= 30;
   if (habit === "reading") return isReadingComplete(log);
   if (habit === "water") return (log?.water ?? 0) >= settings.waterTarget;
   return Boolean(log?.mindful);
@@ -337,42 +332,28 @@ export function isChallengeLogDate(settings: ChallengeSettings, date: string, to
   return isChallengeDate(settings, date) && date <= today;
 }
 
-export function usedSkipsForDate(settings: ChallengeSettings, logs: Record<string, DayLog>, date: string, today = localDateString()): number {
-  if (!settings.skipsEnabled || !isChallengeLogDate(settings, date, today)) return 0;
-  const dates = Object.keys(logs).filter((loggedDate) => {
-    if (!isChallengeLogDate(settings, loggedDate, today)) return false;
-    return settings.skipScope === "kihivas" || weekStart(loggedDate) === weekStart(date);
-  });
-  return dates.reduce((total, loggedDate) => total + new Set(logs[loggedDate]?.skips ?? []).size, 0);
-}
-
-export function canUseSkip(settings: ChallengeSettings, logs: Record<string, DayLog>, date: string, habit: HabitId, today = localDateString()): boolean {
-  const log = logs[date];
-  if (!settings.skipsEnabled || !isChallengeLogDate(settings, date, today) || !settings.habits[habit]) return false;
-  if (log?.skips?.includes(habit)) return false;
-  return usedSkipsForDate(settings, logs, date, today) < Math.max(0, settings.skipAllowance);
-}
-
 export function isCustomHabitComplete(habitId: string, log: DayLog | undefined): boolean {
   return Boolean(log?.customHabits?.[habitId]);
 }
 
 export function completionForDay(log: DayLog | undefined, settings: ChallengeSettings): number {
+  if (log?.restDay) return 0;
   const habits = (Object.keys(settings.habits) as HabitId[]).filter((habit) => settings.habits[habit]);
   const customHabits = settings.customHabits ?? [];
   const total = habits.length + customHabits.length;
   if (!total) return 0;
-  const completed = habits.filter((habit) => isDayHabitComplete(habit, log, settings) || log?.skips?.includes(habit)).length;
+  const completed = habits.filter((habit) => isDayHabitComplete(habit, log, settings)).length;
   return Math.round(((completed + customHabits.filter((habit) => isCustomHabitComplete(habit.id, log)).length) / total) * 100);
 }
 
-export function statusForDay(date: string, settings: ChallengeSettings, logs: Record<string, DayLog>, today = localDateString()): "future" | "current" | "complete" | "partial" | "incomplete" | "skip" {
+export function statusForDay(date: string, settings: ChallengeSettings, logs: Record<string, DayLog>, today = localDateString()): "future" | "current" | "complete" | "partial" | "incomplete" | "rest" {
   if (!settings.active) return "future";
   const number = challengeDay(settings, date);
-  if (!number || date > today) return "future";
-  if (date === today) return "current";
   const log = logs[date];
-  if (log?.skips?.length) return "skip";
+  if (!number) return "future";
+  if (log?.restDay) return "rest";
+  if (date > today) return "future";
+  if (date === today) return "current";
   const completion = completionForDay(log, settings);
   if (completion === 100) return "complete";
   if (completion > 0) return "partial";

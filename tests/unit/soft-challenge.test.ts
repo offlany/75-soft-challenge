@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
   addDays,
   aggregateGroceries,
-  canUseSkip,
   canLogDate,
   challengeDay,
   challengePhase,
@@ -13,13 +12,13 @@ import {
   createRestartState,
   dayNumber,
   daysUntilStart,
+  isDayHabitComplete,
   isMealPlanDate,
   mealAssignmentsOutsideChallenge,
   normalizeDayLogPatch,
   progressPictureDays,
   restDayInWeek,
   statusForDay,
-  usedSkipsForDate,
   type DayLog
 } from "@/lib/soft-challenge";
 
@@ -28,7 +27,7 @@ describe("75 Soft calculations", () => {
     const state = createInitialState();
 
     expect(state.settings.active).toBe(false);
-    expect(state.settings.restDay).toBe("");
+    expect(state.settings.restDay).toBeUndefined();
     expect(state.logs).toEqual({});
     expect(state.assignments).toEqual([]);
   });
@@ -126,29 +125,27 @@ describe("75 Soft calculations", () => {
     expect(completionForDay({ water: 4.5 }, state.settings)).toBe(25);
   });
 
-  it("enforces skip allowance within the configured scope and ignores duplicate entries", () => {
+  it("treats a rest day as a full day off without faking habit completion", () => {
     const state = createInitialState();
-    state.settings.active = true;
-    state.settings.startDate = "2026-11-01";
-    state.settings.skipAllowance = 1;
-    state.logs = {
-      "2026-11-02": { skips: ["mindful", "mindful"] },
-      "2026-11-03": { skips: ["water"] },
-      "2026-11-10": { skips: ["reading"] }
-    };
-    expect(usedSkipsForDate(state.settings, state.logs, "2026-11-03", "2026-11-12")).toBe(2);
-    expect(canUseSkip(state.settings, state.logs, "2026-11-03", "movement", "2026-11-12")).toBe(false);
-    state.settings.skipScope = "kihivas";
-    expect(usedSkipsForDate(state.settings, state.logs, "2026-11-03", "2026-11-12")).toBe(3);
+    const restLog = { restDay: true };
+
+    expect(completionForDay(restLog, state.settings)).toBe(0);
+    expect(isDayHabitComplete("movement", restLog, state.settings)).toBe(false);
+    expect(statusForDay("2026-12-31", { ...state.settings, active: true, startDate: "2026-12-01" }, { "2026-12-31": restLog }, "2026-12-30")).toBe("rest");
   });
 
-  it("allows one rest day per Monday-Sunday week and excuses movement only", () => {
+  it("allows one rest day per Monday-Sunday week and resets at the boundary", () => {
     const state = createInitialState();
     const logs = { "2026-12-31": { restDay: true } };
 
     expect(restDayInWeek("2027-01-01", logs)).toBe("2026-12-31");
     expect(restDayInWeek("2027-01-02", { ...logs, "2027-01-02": { restDay: true } })).toBe("2026-12-31");
-    expect(completionForDay(logs["2026-12-31"], state.settings)).toBe(25);
+    expect(restDayInWeek("2027-01-04", logs)).toBeUndefined();
+    expect(completionForDay(logs["2026-12-31"], state.settings)).toBe(0);
+
+    const movedLogs = { "2026-12-31": { restDay: false }, "2027-01-02": { restDay: true } };
+    expect(restDayInWeek("2027-01-02", movedLogs)).toBe("2027-01-02");
+    expect(restDayInWeek("2027-01-02", {})).toBeUndefined();
   });
 
   it("includes custom habits in daily completion", () => {
