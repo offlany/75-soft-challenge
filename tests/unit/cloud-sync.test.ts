@@ -76,9 +76,9 @@ describe("cloud sync state mapping", () => {
     cloud.logs["2026-11-01"] = { water: 2 };
     const snapshot = { records: createCloudRecords(cloud, "uid-a", "client-a"), state: cloud, fromCache: false, hasPendingWrites: false };
 
-    expect(decideCloudRestore(snapshot, local, local, false, false)).toBe("cloud");
-    expect(decideCloudRestore(snapshot, local, local, true, false)).toBe("migration");
-    expect(decideCloudRestore(snapshot, local, local, true, true)).toBe("cloud");
+    expect(decideCloudRestore(snapshot, local, false, false)).toBe("cloud");
+    expect(decideCloudRestore(snapshot, local, true, false)).toBe("migration");
+    expect(decideCloudRestore(snapshot, local, true, true)).toBe("cloud");
   });
 
   it("does not initialize an empty account from an unavailable cached snapshot", () => {
@@ -86,7 +86,7 @@ describe("cloud sync state mapping", () => {
     state.settings.active = true;
     const snapshot = { records: new Map(), state: null, fromCache: true, hasPendingWrites: false };
 
-    expect(decideCloudRestore(snapshot, state, state, false, false)).toBe("unavailable");
+    expect(decideCloudRestore(snapshot, state, false, false)).toBe("unavailable");
   });
 
   it("keeps an authenticated empty account separate from meaningful guest data", () => {
@@ -95,8 +95,8 @@ describe("cloud sync state mapping", () => {
     guest.logs["2026-11-01"] = { water: 1 };
     const snapshot = { records: new Map(), state: null, fromCache: false, hasPendingWrites: false };
 
-    expect(decideCloudRestore(snapshot, guest, guest, false, false)).toBe("empty");
-    expect(decideCloudRestore(snapshot, guest, guest, true, false)).toBe("migration");
-    expect(decideCloudRestore(snapshot, guest, guest, true, true)).toBe("empty");
+    expect(decideCloudRestore(snapshot, guest, false, false)).toBe("empty");
+    expect(decideCloudRestore(snapshot, guest, true, false)).toBe("migration");
+    expect(decideCloudRestore(snapshot, guest, true, true)).toBe("empty");
   });
 });

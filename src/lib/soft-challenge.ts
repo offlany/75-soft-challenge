@@ -44,6 +44,20 @@ export type Recipe = {
   instructions: string[];
 };
 
+export type DailyTargets = {
+  movementMinutes: number;
+  readingPages: number;
+  readingMinutes: number;
+  waterLiters: number;
+};
+
+export type HolidayPeriod = {
+  id: string;
+  startDate: string;
+  endDate: string;
+  targets: Partial<DailyTargets>;
+};
+
 export type ChallengeSettings = {
   active: boolean;
   startDate: string;
@@ -53,6 +67,7 @@ export type ChallengeSettings = {
   includeDayOnePicture: boolean;
   habits: Record<HabitId, boolean>;
   customHabits: CustomHabit[];
+  holidayPeriods?: HolidayPeriod[];
   skipsEnabled?: boolean;
   skipAllowance?: number;
   skipScope?: "het" | "kihivas";
@@ -305,8 +320,35 @@ export function progressPictureDays(settings: ChallengeSettings): string[] {
   return dates;
 }
 
-export function isReadingComplete(log: DayLog | undefined): boolean {
-  return (log?.readingPages ?? 0) >= 10 || (log?.readingMinutes ?? 0) >= 30;
+export function getNormalDailyTargets(settings: ChallengeSettings): DailyTargets {
+  return { movementMinutes: 30, readingPages: 10, readingMinutes: 30, waterLiters: settings.waterTarget };
+}
+
+export function holidayForDate(settings: ChallengeSettings, date: string): HolidayPeriod | undefined {
+  if (!isChallengeDate(settings, date)) return undefined;
+  return settings.holidayPeriods?.find((period) => period.startDate <= date && date <= period.endDate);
+}
+
+export function getEffectiveDailyTargets(settings: ChallengeSettings, date?: string): DailyTargets {
+  const normal = getNormalDailyTargets(settings);
+  const overrides = date ? holidayForDate(settings, date)?.targets : undefined;
+  if (!overrides) return normal;
+  return { ...normal, ...overrides, waterLiters: Math.min(normal.waterLiters, overrides.waterLiters ?? normal.waterLiters) };
+}
+
+export function validateHolidayPeriod(settings: ChallengeSettings, period: HolidayPeriod, checkWaterLimit = true) {
+  if (!isValidCalendarDate(period.startDate) || !isValidCalendarDate(period.endDate) || period.startDate > period.endDate || !isChallengeDate(settings, period.startDate) || !isChallengeDate(settings, period.endDate)) return "dates";
+  if (settings.holidayPeriods?.some((existing) => existing.id !== period.id && existing.startDate <= period.endDate && period.startDate <= existing.endDate)) return "overlap";
+  const normal = getNormalDailyTargets(settings);
+  for (const key of Object.keys(period.targets) as (keyof DailyTargets)[]) {
+    const target = period.targets[key];
+    if (target === undefined || !Number.isFinite(target) || target <= 0 || ((key !== "waterLiters" || checkWaterLimit) && target > normal[key]) || (key !== "waterLiters" && !Number.isInteger(target))) return "targets";
+  }
+  return null;
+}
+
+export function isReadingComplete(log: DayLog | undefined, targets: DailyTargets): boolean {
+  return (log?.readingPages ?? 0) >= targets.readingPages || (log?.readingMinutes ?? 0) >= targets.readingMinutes;
 }
 
 export function normalizeDayLogPatch(patch: Partial<DayLog>): Partial<DayLog> {
@@ -320,11 +362,12 @@ export function normalizeDayLogPatch(patch: Partial<DayLog>): Partial<DayLog> {
   return normalized;
 }
 
-export function isDayHabitComplete(habit: HabitId, log: DayLog | undefined, settings: ChallengeSettings): boolean {
+export function isDayHabitComplete(habit: HabitId, log: DayLog | undefined, settings: ChallengeSettings, date?: string): boolean {
   if (!settings.habits[habit]) return true;
-  if (habit === "movement") return (log?.exerciseMinutes ?? 0) >= 30;
-  if (habit === "reading") return isReadingComplete(log);
-  if (habit === "water") return (log?.water ?? 0) >= settings.waterTarget;
+  const targets = getEffectiveDailyTargets(settings, log?.restDay ? undefined : date);
+  if (habit === "movement") return (log?.exerciseMinutes ?? 0) >= targets.movementMinutes;
+  if (habit === "reading") return isReadingComplete(log, targets);
+  if (habit === "water") return (log?.water ?? 0) >= targets.waterLiters;
   return Boolean(log?.mindful);
 }
 
@@ -336,13 +379,13 @@ export function isCustomHabitComplete(habitId: string, log: DayLog | undefined):
   return Boolean(log?.customHabits?.[habitId]);
 }
 
-export function completionForDay(log: DayLog | undefined, settings: ChallengeSettings): number {
+export function completionForDay(log: DayLog | undefined, settings: ChallengeSettings, date?: string): number {
   if (log?.restDay) return 0;
   const habits = (Object.keys(settings.habits) as HabitId[]).filter((habit) => settings.habits[habit]);
   const customHabits = settings.customHabits ?? [];
   const total = habits.length + customHabits.length;
   if (!total) return 0;
-  const completed = habits.filter((habit) => isDayHabitComplete(habit, log, settings)).length;
+  const completed = habits.filter((habit) => isDayHabitComplete(habit, log, settings, date)).length;
   return Math.round(((completed + customHabits.filter((habit) => isCustomHabitComplete(habit.id, log)).length) / total) * 100);
 }
 
@@ -354,10 +397,24 @@ export function statusForDay(date: string, settings: ChallengeSettings, logs: Re
   if (log?.restDay) return "rest";
   if (date > today) return "future";
   if (date === today) return "current";
-  const completion = completionForDay(log, settings);
+  const completion = completionForDay(log, settings, date);
   if (completion === 100) return "complete";
   if (completion > 0) return "partial";
   return "incomplete";
+}
+
+export function challengeProgress(state: SoftState, today = localDateString()) {
+  const { settings } = state;
+  const logs = Object.entries(state.logs).filter(([date]) => isChallengeLogDate(settings, date, today));
+  const tracked = logs.filter(([, log]) => !log.restDay);
+  const completion = tracked.map(([date, log]) => completionForDay(log, settings, date));
+  return {
+    rest: logs.length - tracked.length,
+    complete: completion.filter((value) => value === 100).length,
+    partial: completion.filter((value) => value > 0 && value < 100).length,
+    waterDays: tracked.filter(([date, log]) => (log.water ?? 0) >= getEffectiveDailyTargets(settings, date).waterLiters).length,
+    logs: tracked.map(([, log]) => log)
+  };
 }
 
 export function weekStart(value: string): string {

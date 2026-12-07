@@ -1,4 +1,4 @@
-import { createInitialState, localDateString, parseLocalDate, trackedHabits, weekStart, type ChallengeSettings, type DayLog, type Ingredient, type Recipe, type SoftState } from "@/lib/soft-challenge";
+import { createInitialState, localDateString, parseLocalDate, trackedHabits, validateHolidayPeriod, weekStart, type ChallengeSettings, type DailyTargets, type DayLog, type HolidayPeriod, type Ingredient, type Recipe, type SoftState } from "@/lib/soft-challenge";
 
 export const SOFT_BACKUP_VERSION = 2;
 export const MAX_BACKUP_BYTES = 12_000_000;
@@ -109,6 +109,29 @@ function normalizeCustomHabits(value: unknown): ChallengeSettings["customHabits"
   return uniqueStrings(normalized.map((habit) => habit.id)) ? normalized : null;
 }
 
+function normalizeHolidayPeriods(value: unknown, settings: ChallengeSettings): HolidayPeriod[] | null {
+  if (!Array.isArray(value) || value.length > 75) return null;
+  const periods: HolidayPeriod[] = [];
+  for (const period of value) {
+    if (!isRecord(period) || !isRecord(period.targets)) return null;
+    const id = readNonEmptyString(period, "id");
+    const startDate = readString(period, "startDate");
+    const endDate = readString(period, "endDate");
+    if (!id || !startDate || !endDate || periods.some((existing) => existing.id === id)) return null;
+    const targets: Partial<DailyTargets> = {};
+    for (const key of ["movementMinutes", "readingPages", "readingMinutes", "waterLiters"] as const) {
+      if (!(key in period.targets)) continue;
+      const target = readNumber(period.targets, key, undefined, Number.MIN_VALUE);
+      if (target === null) return null;
+      targets[key] = target;
+    }
+    const normalized = { id, startDate, endDate, targets };
+    if (validateHolidayPeriod({ ...settings, holidayPeriods: periods }, normalized, false)) return null;
+    periods.push(normalized);
+  }
+  return periods;
+}
+
 function normalizeSettings(value: unknown, initial: ChallengeSettings): ChallengeSettings | null {
   if (!isRecord(value)) return null;
   const active = readBoolean(value, "active", initial.active);
@@ -131,7 +154,10 @@ function normalizeSettings(value: unknown, initial: ChallengeSettings): Challeng
   }, {}) : null;
   const customHabits = normalizeCustomHabits(value.customHabits);
   if (active === null || startDate === null || !isDateString(startDate, true) || startTime === null || !isTimeString(startTime) || waterTarget === null || pictureInterval === null || includeDayOnePicture === null || skipsEnabled === null || skipAllowance === null || restDay === null || (skipScope !== undefined && skipScope !== "het" && skipScope !== "kihivas") || habits === null || customHabits === null) return null;
-  return { active, startDate, startTime, waterTarget, pictureInterval, includeDayOnePicture, ...(skipsEnabled === undefined ? {} : { skipsEnabled }), ...(skipAllowance === undefined ? {} : { skipAllowance }), ...(skipScope === undefined ? {} : { skipScope: skipScope as ChallengeSettings["skipScope"] }), ...(restDay === undefined ? {} : { restDay }), habits: habits as ChallengeSettings["habits"], customHabits };
+  const settings: ChallengeSettings = { active, startDate, startTime, waterTarget, pictureInterval, includeDayOnePicture, ...(skipsEnabled === undefined ? {} : { skipsEnabled }), ...(skipAllowance === undefined ? {} : { skipAllowance }), ...(skipScope === undefined ? {} : { skipScope }), ...(restDay === undefined ? {} : { restDay }), habits: habits as ChallengeSettings["habits"], customHabits };
+  if (!("holidayPeriods" in value)) return settings;
+  const holidayPeriods = normalizeHolidayPeriods(value.holidayPeriods, settings);
+  return holidayPeriods ? { ...settings, holidayPeriods } : null;
 }
 
 function normalizeDayLog(value: unknown): DayLog | null {

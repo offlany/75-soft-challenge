@@ -19,12 +19,13 @@ export default function WelcomeScreen({ sync, onGuest }: { sync: CloudSyncContro
       <div className="welcome-panel-head"><div><div className="eyebrow">{t("ÜDVÖZLÜNK")}</div><h2>{t("Hogyan szeretnél továbbmenni?")}</h2><p>{t("Válaszd ki, hol szeretnéd tárolni a kihívásod adatait.")}</p></div><LanguageSwitcher /></div>
       <div className="welcome-choices">
         <button type="button" className="welcome-choice welcome-choice-primary" onClick={() => { void sync.signIn(); }} disabled={!sync.configured || signingIn}>
-          <span className="welcome-choice-icon"><Cloud size={25} /></span><span className="welcome-choice-copy"><strong>{t("Folytatás Google-fiókkal")}</strong><small>{t("A kihívásod adatai szinkronizálódnak az eszközeid között. Telefonon és számítógépen is folytathatod.")}</small>{!sync.configured ? <em>{t("A Google-szinkronizálás ezen a példányon nincs konfigurálva.")}</em> : null}{sync.status === "error" && sync.errorKey ? <em role="alert">{t(sync.errorKey)}</em> : null}</span><LogIn size={20} />
+          <span className="welcome-choice-icon"><Cloud size={25} /></span><span className="welcome-choice-copy"><strong>{t(signingIn ? "Bejelentkezés…" : "Folytatás Google-fiókkal")}</strong><small>{t("A kihívásod adatai szinkronizálódnak az eszközeid között. Telefonon és számítógépen is folytathatod.")}</small>{!sync.configured ? <em>{t("A Google-szinkronizálás ezen a példányon nincs konfigurálva.")}</em> : null}</span><LogIn size={20} />
         </button>
-        <button type="button" className="welcome-choice" onClick={onGuest}>
+        <button type="button" className="welcome-choice" onClick={onGuest} disabled={signingIn}>
           <span className="welcome-choice-icon"><UserRound size={25} /></span><span className="welcome-choice-copy"><strong>{t("Folytatás bejelentkezés nélkül")}</strong><small>{t("Adataid ebben a böngészőben maradnak. Más eszközön nem jelennek meg automatikusan, és a böngészőadatok törlésekor elveszhetnek.")}</small></span>
         </button>
       </div>
+      {sync.errorKey ? <p className="account-error" role="alert">{t(sync.errorKey)}</p> : null}
       <p className="welcome-storage-note"><ShieldCheck size={16} /> {t("Vendég módban az adatok IndexedDB-ben, localStorage tartalékban maradnak. JSON biztonsági mentést bármikor készíthetsz a Beállításokban.")}</p>
       <LegalLinks className="welcome-legal" />
     </section>

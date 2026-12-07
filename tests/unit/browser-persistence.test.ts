@@ -33,6 +33,18 @@ describe("browser persistence", () => {
     expect((await loadBrowserState()).state?.logs["2026-11-01"]?.water).toBe(3);
   });
 
+  it("keeps account backups separate from other accounts and guest storage", async () => {
+    const guest = createInitialState();
+    guest.logs["2026-11-01"] = { notes: "guest" };
+    const account = createInitialState();
+    account.logs["2026-11-01"] = { notes: "account" };
+    await saveBrowserState(guest);
+    await saveBrowserState(account, "test-account");
+    expect((await loadBrowserState("different-account")).state).toBeNull();
+    expect((await loadBrowserState("test-account")).state?.logs).toEqual(account.logs);
+    expect((await loadBrowserState()).state?.logs).toEqual(guest.logs);
+  });
+
   it("round-trips export and import data without accepting malformed state", () => {
     const state = createInitialState();
     const exported = serializeSoftState(state);

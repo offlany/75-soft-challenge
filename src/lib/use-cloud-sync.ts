@@ -4,10 +4,11 @@ import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateA
 import type { User } from "firebase/auth";
 import { authErrorKey, deleteCurrentGoogleAccount, signInWithGoogle, signOutFromGoogle, subscribeToAuth, type AuthErrorKey } from "./firebase-auth";
 import { getFirebaseServices, isFirebaseConfigured } from "./firebase-config";
-import { cloudLocale, createCloudPreferenceRecord, createCloudRecords, decideCloudRestore, deleteCloudRecords, loadCloudSnapshot, mergeSoftStates, recordKey, resolveLocalePreference, subscribeToCloud, softStatesEqual, stableSerialize, writeCloudRecords, type CloudRecordMap } from "./cloud-sync";
+import { cloudLocale, createCloudChallenge, createCloudPreferenceRecord, createCloudRecords, decideCloudRestore, deleteCloudRecords, loadCloudSnapshot, mergeSoftStates, recordKey, resolveLocalePreference, subscribeToCloud, softStatesEqual, stableSerialize, writeCloudRecords, type CloudRecordMap } from "./cloud-sync";
 import { readPreferredLocale } from "./i18n";
 import { serializeSoftState } from "./soft-state-io";
 import { createInitialState, type AppLocale, type SoftState } from "./soft-challenge";
+import { loadBrowserState } from "./browser-persistence";
 
 export type CloudSyncStatus = "unavailable" | "guest" | "signing-in" | "syncing" | "synced" | "offline" | "error";
 export type MigrationChoice = "cloud" | "local" | "merge";
@@ -28,7 +29,7 @@ export type CloudSyncController = {
   status: CloudSyncStatus;
   errorKey: "" | AuthErrorKey | "A felhős adat-egyeztetés nem sikerült. Az eredeti helyi adatok változatlanok maradtak." | "A felhős adatok nem olvashatók, ezért nem töltöttem felül a helyi adatokat." | "A felhős szinkronizálás megszakadt. Ellenőrizd a kapcsolatot, majd próbáld újra." | "A felhős adatkapcsolat nincs készen." | "Cloud adatok törlése nem sikerült." | "A Google-fiók törlése nem sikerült.",
   migration: MigrationState | null;
-  signIn: () => Promise<void>;
+  signIn: (offerGuestMigration?: boolean) => Promise<void>;
   signOut: () => Promise<void>;
   deleteCloudData: () => Promise<void>;
   deleteAccount: () => Promise<void>;
@@ -52,10 +53,13 @@ const MIGRATION_MARKERS_KEY = "75-soft-cloud-migration-markers";
 
 function clientId(): string {
   if (typeof window === "undefined") return "server";
-  const existing = window.localStorage.getItem(CLIENT_ID_KEY);
-  if (existing) return existing;
   const next = typeof crypto?.randomUUID === "function" ? crypto.randomUUID() : `client-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  window.localStorage.setItem(CLIENT_ID_KEY, next);
+  try {
+    const existing = window.localStorage.getItem(CLIENT_ID_KEY);
+    if (existing) return existing;
+    window.localStorage.setItem(CLIENT_ID_KEY, next);
+  } catch {
+  }
   return next;
 }
 
@@ -108,6 +112,7 @@ export function useCloudSync({ state, setState, ready, locale, localePreferenceR
   const [status, setStatus] = useState<CloudSyncStatus>(configured ? "guest" : "unavailable");
   const [errorKey, setErrorKey] = useState<CloudSyncController["errorKey"]>("");
   const [migration, setMigration] = useState<MigrationState | null>(null);
+  const [creatingChallenge, setCreatingChallenge] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
   const stateRef = useRef(state);
   const guestStateRef = useRef(state);
@@ -121,9 +126,10 @@ export function useCloudSync({ state, setState, ready, locale, localePreferenceR
   const localePreferenceRevisionRef = useRef(localePreferenceRevision);
   const onLocaleChangeRef = useRef(onLocaleChange);
   const cloudWriteQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const pendingLocalWriteRef = useRef(false);
-  const latestWriteRef = useRef(0);
+  const pendingWritesRef = useRef(new Map<string, number>());
   const signInIntentRef = useRef(false);
+  const previousUserRef = useRef<User | null>(null);
+  const initializedGuestRef = useRef(false);
 
   stateRef.current = state;
   localeRef.current = locale;
@@ -139,32 +145,61 @@ export function useCloudSync({ state, setState, ready, locale, localePreferenceR
     lastFingerprintRef.current = "";
   }, []);
 
+  useEffect(() => stopCloud, [stopCloud]);
+
+  useEffect(() => {
+    if (ready && !initializedGuestRef.current) {
+      guestStateRef.current = stateRef.current;
+      initializedGuestRef.current = true;
+    }
+  }, [ready]);
+
   useEffect(() => {
     if (!configured) return;
     clientIdRef.current = clientId();
-    const unsubscribe = subscribeToAuth((nextUser) => {
-      if (!nextUser || (activeRef.current && activeUidRef.current !== nextUser.uid)) stopCloud();
-      setUser(nextUser);
+    const onError = (error: unknown) => {
+      setErrorKey(authErrorKey(error));
+      setStatus("error");
       setAuthReady(true);
-    });
-    return unsubscribe;
-  }, [configured, stopCloud]);
+    };
+    try {
+      return subscribeToAuth((nextUser) => {
+        const previousUser = previousUserRef.current;
+        if (previousUser?.uid !== nextUser?.uid) {
+          if (!previousUser) guestStateRef.current = stateRef.current;
+          stopCloud();
+          setMigration(null);
+          setCreatingChallenge(false);
+          if (!nextUser) setState(guestStateRef.current);
+        }
+        previousUserRef.current = nextUser;
+        setUser(nextUser);
+        setAuthReady(true);
+        if (!nextUser) {
+          setErrorKey("");
+          setStatus("guest");
+        }
+      }, onError);
+    } catch (error) {
+      onError(error);
+    }
+  }, [configured, setState, stopCloud]);
 
-  useEffect(() => {
-    if (!user && !activeRef.current) guestStateRef.current = state;
-  }, [state, user]);
-
-  const queueCloudWrite = useCallback((db: NonNullable<ReturnType<typeof getFirebaseServices>>["db"], uid: string, nextRecords: CloudRecordMap, previousRecords: CloudRecordMap) => {
-    const writeId = latestWriteRef.current + 1;
-    latestWriteRef.current = writeId;
-    pendingLocalWriteRef.current = true;
-    const queuedWrite = cloudWriteQueueRef.current.catch(() => undefined).then(() => writeCloudRecords(db, uid, nextRecords, previousRecords));
-    cloudWriteQueueRef.current = queuedWrite.then(() => undefined, () => undefined);
-    void queuedWrite.then(() => {
-      if (writeId === latestWriteRef.current) pendingLocalWriteRef.current = false;
-    }, () => {
-      if (writeId === latestWriteRef.current) pendingLocalWriteRef.current = false;
-    });
+  const queueCloudWrite = useCallback((db: NonNullable<ReturnType<typeof getFirebaseServices>>["db"], uid: string, nextRecords: CloudRecordMap, previousRecords: CloudRecordMap, startingChallenge = false) => {
+    const pending = pendingWritesRef.current;
+    pending.set(uid, (pending.get(uid) ?? 0) + 1);
+    const settingsKey = recordKey("meta", "settings");
+    const settingsRecord = nextRecords.get(settingsKey);
+    const queuedWrite = startingChallenge && settingsRecord
+      ? createCloudChallenge(db, uid, settingsRecord, previousRecords.get(settingsKey)).then(() => writeCloudRecords(db, uid, nextRecords, new Map(previousRecords).set(settingsKey, settingsRecord)))
+      : writeCloudRecords(db, uid, nextRecords, previousRecords);
+    cloudWriteQueueRef.current = Promise.allSettled([cloudWriteQueueRef.current, queuedWrite]).then(() => undefined);
+    const settled = () => {
+      const remaining = (pending.get(uid) ?? 1) - 1;
+      if (remaining) pending.set(uid, remaining);
+      else pending.delete(uid);
+    };
+    void queuedWrite.then(settled, settled);
     return queuedWrite;
   }, []);
 
@@ -172,7 +207,9 @@ export function useCloudSync({ state, setState, ready, locale, localePreferenceR
     const storedLocale = readPreferredLocale();
     const explicitLocaleChanged = localePreferenceRevisionRef.current !== localeRevisionAtStart;
     const effectiveLocale = explicitLocaleChanged ? localeRef.current : resolveLocalePreference(localeRef.current, storedLocale, preferredLocale);
-    const nextRecords = createCloudRecords(nextState, uid, clientIdRef.current, baseline, Date.now(), { locale: effectiveLocale });
+    const nextRecords = upload ? createCloudRecords(nextState, uid, clientIdRef.current, baseline, Date.now(), { locale: effectiveLocale }) : baseline;
+    if (upload) await queueCloudWrite(db, uid, nextRecords, baseline, nextState.settings.active && !baseline.get(recordKey("meta", "settings"))?.envelope.payload.active);
+    if (previousUserRef.current?.uid !== uid) return;
     recordsRef.current = nextRecords;
     activeRef.current = true;
     activeUidRef.current = uid;
@@ -180,15 +217,14 @@ export function useCloudSync({ state, setState, ready, locale, localePreferenceR
     setState(nextState);
     setErrorKey("");
     setStatus("syncing");
-    if (upload) await queueCloudWrite(db, uid, nextRecords, baseline);
     if (preferredLocale && !storedLocale && localePreferenceRevisionRef.current === localeRevisionAtStart) onLocaleChangeRef.current?.(preferredLocale);
     setMigration(null);
     unsubscribeRef.current?.();
     unsubscribeRef.current = subscribeToCloud(db, uid, (snapshot) => {
       if (!activeRef.current || activeUidRef.current !== uid) return;
-      recordsRef.current = snapshot.records;
-      const hasLocalPendingChanges = pendingLocalWriteRef.current || snapshot.hasPendingWrites;
-      if (!hasLocalPendingChanges && snapshot.state && !softStatesEqual(snapshot.state, stateRef.current)) {
+      const hasLocalPendingChanges = pendingWritesRef.current.has(uid) || snapshot.hasPendingWrites;
+      if (!hasLocalPendingChanges && !snapshot.fromCache) recordsRef.current = snapshot.records;
+      if (!hasLocalPendingChanges && !snapshot.fromCache && snapshot.state && !softStatesEqual(snapshot.state, stateRef.current)) {
         lastFingerprintRef.current = stableSerialize(snapshot.state);
         setState(snapshot.state);
       }
@@ -196,41 +232,30 @@ export function useCloudSync({ state, setState, ready, locale, localePreferenceR
     }, () => {
       setErrorKey("A felhős szinkronizálás megszakadt. Ellenőrizd a kapcsolatot, majd próbáld újra.");
       setStatus("error");
-    }, nextState);
+    }, () => stateRef.current);
     setStatus(typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "synced");
   }, [queueCloudWrite, setState]);
 
   useEffect(() => {
-    if (!ready || !configured) return;
+    if (!ready || !configured || !user) return;
     let cancelled = false;
-    if (!user) {
-      stopCloud();
-      setMigration(null);
-      setErrorKey("");
-      setStatus(configured ? "guest" : "unavailable");
-      if (activeUidRef.current === "" && !softStatesEqual(stateRef.current, guestStateRef.current)) setState(guestStateRef.current);
-      return;
-    }
 
     const prepare = async () => {
-      const services = getFirebaseServices();
-      if (!services) {
-        setErrorKey("A felhős adatkapcsolat nincs készen.");
-        setStatus("error");
-        return;
-      }
       setStatus("syncing");
       setErrorKey("" as CloudSyncController["errorKey"]);
       try {
+        const services = getFirebaseServices();
+        if (!services) throw new Error("Firebase is not configured.");
+        if (activeUidRef.current === user.uid && pendingWritesRef.current.has(user.uid)) return;
         if (activeRef.current && activeUidRef.current !== user.uid) stopCloud();
         const localeRevisionAtStart = localePreferenceRevisionRef.current;
-        const snapshot = await loadCloudSnapshot(services.db, user.uid, stateRef.current);
+        const localBackup = await loadBrowserState(user.uid).catch(() => null);
         if (cancelled) return;
-        const localState = stateRef.current;
+        const snapshot = await loadCloudSnapshot(services.db, user.uid, localBackup?.state ?? stateRef.current);
+        if (cancelled) return;
         const guestState = guestStateRef.current;
-        const intentionalSignIn = signInIntentRef.current;
         const cloudExists = snapshot.state !== null;
-        const decision = decideCloudRestore(snapshot, localState, guestState, intentionalSignIn, hasCompletedMigration(user.uid, guestState));
+        const decision = decideCloudRestore(snapshot, guestState, signInIntentRef.current, hasCompletedMigration(user.uid, guestState));
         if (decision === "unavailable") {
           setErrorKey("A felhős adatok nem olvashatók, ezért nem töltöttem felül a helyi adatokat.");
           setStatus("error");
@@ -246,8 +271,7 @@ export function useCloudSync({ state, setState, ready, locale, localePreferenceR
           signInIntentRef.current = false;
           return;
         }
-        const nextState = decision === "empty" ? createInitialState() : localState;
-        await activateCloud(nextState, user.uid, services.db, snapshot.records, true, null, localeRevisionAtStart);
+        await activateCloud(createInitialState(), user.uid, services.db, snapshot.records, false, cloudLocale(snapshot.records), localeRevisionAtStart);
         signInIntentRef.current = false;
       } catch {
         if (cancelled) return;
@@ -260,7 +284,8 @@ export function useCloudSync({ state, setState, ready, locale, localePreferenceR
   }, [activateCloud, configured, ready, retryNonce, setState, stopCloud, user]);
 
   useEffect(() => {
-    if (!ready || !configured || !user || !activeRef.current) return;
+    if (!ready || !configured || !user || !activeRef.current || activeUidRef.current !== user.uid || creatingChallenge) return;
+    if (!recordsRef.current.get(recordKey("meta", "settings"))?.envelope.payload.active) return;
     const storedLocale = readPreferredLocale();
     if (storedLocale !== locale) return;
     const services = getFirebaseServices();
@@ -285,7 +310,7 @@ export function useCloudSync({ state, setState, ready, locale, localePreferenceR
       setErrorKey("A felhős szinkronizálás megszakadt. Ellenőrizd a kapcsolatot, majd próbáld újra.");
       setStatus("error");
     });
-  }, [configured, locale, localePreferenceRevision, queueCloudWrite, ready, user]);
+  }, [configured, creatingChallenge, locale, localePreferenceRevision, queueCloudWrite, ready, user]);
 
   useEffect(() => {
     if (!ready || !configured || !user || !activeRef.current || migration) return;
@@ -293,20 +318,29 @@ export function useCloudSync({ state, setState, ready, locale, localePreferenceR
     if (!services || activeUidRef.current !== user.uid) return;
     const fingerprint = stableSerialize(state);
     if (fingerprint === lastFingerprintRef.current) return;
+    if (!state.settings.active && !recordsRef.current.has(recordKey("meta", "settings"))) return;
     const nextRecords = createCloudRecords(state, user.uid, clientIdRef.current, recordsRef.current, Date.now(), { locale });
     const previousRecords = recordsRef.current;
+    const startingChallenge = state.settings.active && previousRecords.get(recordKey("meta", "settings"))?.envelope.payload.active !== true;
+    if (startingChallenge) setCreatingChallenge(true);
     recordsRef.current = nextRecords;
     lastFingerprintRef.current = fingerprint;
     setStatus("syncing");
-    void queueCloudWrite(services.db, user.uid, nextRecords, previousRecords).then(() => {
-      setStatus(typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "synced");
+    void queueCloudWrite(services.db, user.uid, nextRecords, previousRecords, startingChallenge).then(() => {
+      if (startingChallenge && activeUidRef.current === user.uid) setCreatingChallenge(false);
+      if (activeUidRef.current === user.uid && !pendingWritesRef.current.has(user.uid)) setStatus(typeof navigator !== "undefined" && !navigator.onLine ? "offline" : "synced");
     }).catch(() => {
+      if (activeUidRef.current !== user.uid) return;
       recordsRef.current = previousRecords;
       lastFingerprintRef.current = "";
+      if (startingChallenge) {
+        stopCloud();
+        setCreatingChallenge(false);
+      }
       setErrorKey("A felhős szinkronizálás megszakadt. Ellenőrizd a kapcsolatot, majd próbáld újra.");
       setStatus("error");
     });
-  }, [configured, locale, migration, queueCloudWrite, ready, state, user]);
+  }, [configured, locale, migration, queueCloudWrite, ready, state, stopCloud, user]);
 
   useEffect(() => {
     if (!configured || typeof window === "undefined") return;
@@ -317,8 +351,8 @@ export function useCloudSync({ state, setState, ready, locale, localePreferenceR
     return () => { window.removeEventListener("offline", setOffline); window.removeEventListener("online", setOnline); };
   }, [configured]);
 
-  const signIn = useCallback(async () => {
-    signInIntentRef.current = true;
+  const signIn = useCallback(async (offerGuestMigration = false) => {
+    signInIntentRef.current = offerGuestMigration;
     guestStateRef.current = stateRef.current;
     setStatus("signing-in");
     setErrorKey("");
@@ -378,6 +412,7 @@ export function useCloudSync({ state, setState, ready, locale, localePreferenceR
       const selected = choice === "cloud" ? migration.cloudState : choice === "merge" && migration.cloudState ? mergeSoftStates(migration.localState, migration.cloudState) : migration.localState;
       if (!selected) return;
       await activateCloud(selected, user.uid, services.db, migration.cloudRecords, choice !== "cloud", choice === "cloud" ? cloudLocale(migration.cloudRecords) : null, localePreferenceRevisionRef.current);
+      if (previousUserRef.current?.uid !== user.uid) return;
       rememberCompletedMigration(user.uid, migration.localState);
       signInIntentRef.current = false;
     } catch {
@@ -399,7 +434,7 @@ export function useCloudSync({ state, setState, ready, locale, localePreferenceR
   return {
     configured,
     authReady,
-    isActive: Boolean(user && activeRef.current && activeUidRef.current === user.uid),
+    isActive: Boolean(user && activeRef.current && activeUidRef.current === user.uid && !creatingChallenge),
     isRestoring: configured && (!authReady || Boolean(user && (activeUidRef.current !== user.uid || (!activeRef.current && !migration && status === "syncing")))),
     user: publicUser(user),
     status,

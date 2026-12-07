@@ -37,6 +37,7 @@ import {
   aggregateGroceries,
   canLogDate,
   challengePhase,
+  challengeProgress,
   challengeEndDate,
   completionForDay,
   createInitialState,
@@ -44,6 +45,9 @@ import {
   dayNumber,
   daysUntilStart,
   formatDate,
+  formatNumber,
+  getEffectiveDailyTargets,
+  holidayForDate,
   isChallengeDate,
   isChallengeLogDate,
   isValidCalendarDate,
@@ -61,6 +65,7 @@ import {
   type ChallengePhase,
   type CookingBatch,
   type DayLog,
+  type DailyTargets,
   type HabitId,
   type MealSlot,
   type Recipe,
@@ -82,7 +87,6 @@ import { AccountControl, MigrationDialog } from "./account-sync";
 import { useCloudSync } from "@/lib/use-cloud-sync";
 import WelcomeScreen from "./welcome-screen";
 import { LegalLinks } from "./legal-links";
-import { hasMeaningfulLocalState } from "@/lib/cloud-sync";
 
 type View = "overview" | "calendar" | "journal" | "recipes" | "planner" | "groceries" | "progress" | "settings";
 
@@ -109,13 +113,32 @@ const fullWeekdayNames = ["Hétfő", "Kedd", "Szerda", "Csütörtök", "Péntek"
 const isStaticMode = process.env.NEXT_PUBLIC_STATIC_MODE === "true";
 const ENTRY_MODE_KEY = "75-soft-entry-mode";
 
+function readEntryMode(): string | null {
+  try { return window.localStorage.getItem(ENTRY_MODE_KEY); } catch { return null; }
+}
+
+function saveEntryMode(mode: "guest" | null): void {
+  try {
+    if (mode) window.localStorage.setItem(ENTRY_MODE_KEY, mode);
+    else window.localStorage.removeItem(ENTRY_MODE_KEY);
+  } catch {
+  }
+}
+
 function defaultLog(log?: DayLog): DayLog {
   return log ?? { alcohol: "unknown" };
 }
 
+function habitTargetSummary(habit: HabitId, log: DayLog, targets: DailyTargets, t: (key: string) => string): string {
+  if (habit === "movement") return `${log.exerciseMinutes ?? 0} / ${targets.movementMinutes} ${t("perc")}`;
+  if (habit === "reading") return `${log.readingPages ?? 0} / ${targets.readingPages} ${t("oldal")} ${t("vagy")} ${log.readingMinutes ?? 0} / ${targets.readingMinutes} ${t("perc")}`;
+  if (habit === "water") return `${formatNumber(log.water ?? 0)} / ${formatNumber(targets.waterLiters)} L`;
+  return t(habitLabels[habit].detail);
+}
+
 function LoadingGate({ sync }: { sync?: ReturnType<typeof useCloudSync> }) {
   const { t } = useLanguage();
-  return <div className="app-loading"><div className="brand-mark"><Leaf size={22} /></div><p>{t(sync?.status === "error" ? "A felhős adatok betöltése nem sikerült." : "Betöltés…")}</p>{sync?.status === "error" ? <button type="button" className="secondary-button" onClick={sync.retry}>{t("Újrapróbálás")}</button> : null}<LegalLinks className="loading-legal" />{sync ? <MigrationDialog sync={sync} /> : null}</div>;
+  return <div className="app-loading"><div className="brand-mark"><Leaf size={22} /></div><p role={sync?.status === "error" ? "alert" : "status"}>{t(sync?.status === "error" ? sync.errorKey || "A felhős adatok betöltése nem sikerült." : "Betöltés…")}</p>{sync?.status === "error" && !sync.migration ? <><button type="button" className="secondary-button" onClick={sync.retry}>{t("Újrapróbálás")}</button>{sync.user ? <button type="button" className="text-button" onClick={() => { void sync.signOut(); }}>{t("Kijelentkezés")}</button> : null}</> : null}<LegalLinks className="loading-legal" />{sync ? <MigrationDialog sync={sync} /> : null}</div>;
 }
 
 function AppIcon({ icon: Icon, size = 18 }: { icon: typeof Activity; size?: number }) {
@@ -159,9 +182,9 @@ function SoftChallengeApp() {
   const [storageError, setStorageError] = useState("");
   const [mobileOpen, setMobileOpen] = useState(false);
   const [clockTick, setClockTick] = useState(0);
-  const [canPersist, setCanPersist] = useState(isStaticMode);
-  const [entryMode, setEntryMode] = useState<"pending" | "welcome" | "guest" | "authenticated">("pending");
-  const [entryResolved, setEntryResolved] = useState(false);
+  const [canPersist, setCanPersist] = useState(false);
+  const [guestChoice, setGuestChoice] = useState<boolean | null>(null);
+  const [savedMode, setSavedMode] = useState<string | null>(null);
   const saveQueue = useRef<Promise<void>>(Promise.resolve());
   const saveRevision = useRef(0);
   const mobileMenuRef = useRef<HTMLButtonElement>(null);
@@ -169,6 +192,9 @@ function SoftChallengeApp() {
   const mobileFocusReturnRef = useRef<HTMLElement | null>(null);
   const mobileWasOpenRef = useRef(false);
   const cloudSync = useCloudSync({ state, setState, ready: loaded, locale, localePreferenceRevision, onLocaleChange: changeLocale });
+  const guestMode = guestChoice ?? (savedMode === "guest" && state.settings.active);
+  const signedIn = Boolean(cloudSync.user);
+  const accountUid = cloudSync.isActive ? cloudSync.user?.uid : undefined;
 
   const openMobileMenu = () => {
     if (mobileOpen) return;
@@ -225,37 +251,13 @@ function SoftChallengeApp() {
   }, [mobileOpen]);
 
   useEffect(() => {
-    if (!loaded || !cloudSync.authReady) return;
-    if (cloudSync.user) {
-      setEntryMode("authenticated");
-      setEntryResolved(true);
-      return;
-    }
-    if (entryResolved) {
-      if (entryMode === "authenticated") {
-        window.localStorage.setItem(ENTRY_MODE_KEY, "guest");
-        setEntryMode("guest");
-      }
-      return;
-    }
-    const savedMode = window.localStorage.getItem(ENTRY_MODE_KEY);
-    const shouldSkipWelcome = savedMode === "guest" || hasMeaningfulLocalState(state);
-    setEntryMode(shouldSkipWelcome ? "guest" : "welcome");
-    setEntryResolved(true);
-  }, [cloudSync.authReady, cloudSync.user, entryMode, entryResolved, loaded, state]);
-
-  useEffect(() => {
-    if (cloudSync.user && cloudSync.isActive) window.localStorage.setItem(ENTRY_MODE_KEY, "google");
-  }, [cloudSync.isActive, cloudSync.user]);
-
-  useEffect(() => {
     let cancelled = false;
+    setSavedMode(readEntryMode());
     const loadState = async () => {
       try {
         if (isStaticMode) {
           const result = await loadBrowserState();
           if (!cancelled && result.state) setState(parseSoftState(result.state) ?? createInitialState());
-          if (!cancelled) setCanPersist(true);
           return;
         }
 
@@ -263,12 +265,10 @@ function SoftChallengeApp() {
         if (!response.ok) throw new Error("The local state API is unavailable.");
         const incoming = await response.json() as SoftState;
         if (!cancelled) setState(parseSoftState(incoming) ?? createInitialState());
-        if (!cancelled) setCanPersist(true);
       } catch {
         try {
           const result = await loadBrowserState();
           if (!cancelled && result.state) setState(parseSoftState(result.state) ?? createInitialState());
-          if (!cancelled && result.state) setCanPersist(true);
           if (!cancelled && !isStaticMode) setStorageError(result.state ? "A helyi SQLite mentés nem érhető el; böngészős biztonsági mentésből töltöttem be az adatokat." : "A helyi SQLite mentés nem érhető el; még nincs betölthető adat. A következő módosítás után böngészős mentést használok.");
         } catch {
           if (!cancelled) setStorageError(isStaticMode ? "A böngészős mentés nem érhető el. Ellenőrizd a böngésző tárhelybeállításait." : "A helyi és a böngészős mentés sem érhető el.");
@@ -282,15 +282,15 @@ function SoftChallengeApp() {
   }, []);
 
   useEffect(() => {
-    if (!loaded || !canPersist) return;
+    if (!loaded || !cloudSync.authReady || (signedIn && !accountUid) || (!accountUid && (!guestMode || !canPersist))) return;
     const revision = saveRevision.current + 1;
     saveRevision.current = revision;
     setSaveState("mentés…");
     const timeout = window.setTimeout(() => {
       const save = async () => {
         try {
-          if (isStaticMode) {
-            await saveBrowserState(state);
+          if (isStaticMode || accountUid) {
+            await saveBrowserState(state, accountUid);
             if (revision === saveRevision.current) {
               setStorageError("");
               setSaveState("mentve");
@@ -306,7 +306,7 @@ function SoftChallengeApp() {
           }
         } catch {
           try {
-            await saveBrowserState(state);
+            await saveBrowserState(state, accountUid);
             if (revision === saveRevision.current) {
               setSaveState("helyi mentéssel");
               setStorageError("A helyi SQLite mentés nem sikerült; a böngészős biztonsági mentés elkészült.");
@@ -323,7 +323,7 @@ function SoftChallengeApp() {
       saveQueue.current = queuedSave.then(() => undefined, () => undefined);
     }, 300);
     return () => window.clearTimeout(timeout);
-  }, [state, loaded, canPersist]);
+  }, [state, loaded, canPersist, accountUid, cloudSync.authReady, signedIn, guestMode]);
 
   const settings = state.settings;
   const today = localDateString();
@@ -334,7 +334,7 @@ function SoftChallengeApp() {
   const timePercent = (elapsed / 75) * 100;
   const log = defaultLog(state.logs[activeDate]);
   const isRestDay = phase !== "upcoming" && isChallengeDate(settings, activeDate) && Boolean(log.restDay);
-  const dailyCompletion = phase === "upcoming" || !isChallengeDate(settings, activeDate) ? 0 : completionForDay(log, settings);
+  const dailyCompletion = phase === "upcoming" || !isChallengeDate(settings, activeDate) ? 0 : completionForDay(log, settings, activeDate);
   const pictureDays = progressPictureDays(settings);
   const nextPicture = pictureDays.find((date) => date >= today && !state.photos.some((photo) => photo.date === date));
   const countdownDays = phase === "upcoming" ? daysUntilStart(settings.startDate, today) : 0;
@@ -422,9 +422,8 @@ function SoftChallengeApp() {
   };
 
   const continueAsGuest = () => {
-    window.localStorage.setItem(ENTRY_MODE_KEY, "guest");
-    setEntryMode("guest");
-    setEntryResolved(true);
+    saveEntryMode("guest");
+    setGuestChoice(true);
   };
 
   const deleteLocalData = async () => {
@@ -438,9 +437,9 @@ function SoftChallengeApp() {
       await clearBrowserState();
       setCanPersist(false);
       setState(createInitialState());
-      window.localStorage.removeItem(ENTRY_MODE_KEY);
-      setEntryMode("welcome");
-      setEntryResolved(true);
+      saveEntryMode(null);
+      setSavedMode(null);
+      setGuestChoice(false);
       setView("overview");
     } catch {
       setStorageError("A helyi adatok törlése nem sikerült.");
@@ -453,10 +452,9 @@ function SoftChallengeApp() {
     setMobileOpen(false);
   };
 
-  if (!loaded || !entryResolved || (cloudSync.user && cloudSync.isRestoring)) return <LoadingGate sync={cloudSync} />;
-  if (entryMode === "welcome") return <WelcomeScreen sync={cloudSync} onGuest={continueAsGuest} />;
-  if (cloudSync.user && !cloudSync.isActive) return <LoadingGate sync={cloudSync} />;
-  if (!settings.active) return <OnboardingForm settings={settings} onStart={startChallenge} />;
+  if (!loaded || !cloudSync.authReady || (cloudSync.user && !cloudSync.isActive)) return <LoadingGate sync={cloudSync} />;
+  if (!cloudSync.user && !guestMode) return <WelcomeScreen sync={cloudSync} onGuest={continueAsGuest} />;
+  if (!settings.active) return <OnboardingForm settings={settings} onStart={startChallenge} onBack={cloudSync.user ? () => { void cloudSync.signOut(); } : () => setGuestChoice(false)} authenticated={Boolean(cloudSync.user)} />;
 
   return (
     <div className={`soft-app-shell ${mobileOpen ? "menu-open" : ""}`} data-locale={locale}>
@@ -533,6 +531,8 @@ function Overview({ state, phase, today, currentDay, elapsed, timePercent, daily
   const challengeLogs = Object.fromEntries(Object.entries(state.logs).filter(([date]) => isChallengeDate(settings, date)));
   const weekRestDate = restDayInWeek(today, challengeLogs);
   const isRestDay = Boolean(log.restDay);
+  const holiday = !isRestDay && holidayForDate(settings, today);
+  const targets = getEffectiveDailyTargets(settings, isRestDay ? undefined : today);
   const selfCareThisWeek = Object.entries(state.logs).some(([date, item]) => weekStart(date) === weekStart(today) && isChallengeLogDate(settings, date) && Boolean(item.selfCare));
   const todayMeals = state.assignments.filter((assignment) => assignment.date === today);
   const firstPictureDue = settings.includeDayOnePicture && nextPicture === settings.startDate && !state.photos.some((photo) => photo.date === settings.startDate);
@@ -540,24 +540,26 @@ function Overview({ state, phase, today, currentDay, elapsed, timePercent, daily
   const water = new Intl.NumberFormat(locale === "hu" ? "hu-HU" : "en-GB", { maximumFractionDigits: 2 }).format(log.water ?? 0);
   return <div className="page-enter"><PageHeader eyebrow={formatDate(today, { weekday: "long", month: "long", day: "numeric" })} title="Mai áttekintés" action={<button className="secondary-button" type="button" onClick={() => onGoToDate(today)}><ClipboardCheck size={18} /> {t("Mai napló")}</button>} />
     <section className="overview-hero"><div><div className="eyebrow light">{t("75 SOFT CHALLENGE")}</div><h2>{currentDay}. {t("nap")} <span>/ 75</span></h2><p>{formatDate(settings.startDate, { month: "long", day: "numeric" })} – {formatDate(challengeEndDate(settings.startDate), { month: "long", day: "numeric", year: "numeric" })}</p><div className="hero-progress"><div className="hero-progress-head"><span>{t("A kihívás ideje")}</span><strong>{Math.round(timePercent)}%</strong></div><ProgressBar value={timePercent} /><div className="hero-progress-foot"><span>{elapsed} {t("nap eltelt")}</span><span>{Math.max(0, 75 - elapsed)} {t("nap hátra")}</span></div></div></div><div className="hero-ring"><div><strong>{isRestDay ? t("Pihenőnap") : `${dailyCompletion}%`}</strong><span>{isRestDay ? t("nincs kötelező szokás") : t("ma teljesítve")}</span></div></div><div className="hero-blobs" /></section>
-    <div className="stat-grid"><StatCard icon={Flame} label="Napok" value={`${Math.max(1, elapsed)} ${t("nap")}`} detail="eltelt a kihívásból" tone="forest" /><StatCard icon={Droplets} label="Mai víz" value={`${water} L`} detail={`${t("cél")}: ${settings.waterTarget} L`} tone="sage" /><StatCard icon={BookOpen} label="Olvasás" value={`${log.readingPages ?? 0} ${t("oldal")}`} detail={`${log.readingMinutes ?? 0} ${t("perc fókusz")}`} tone="moss" /><StatCard icon={Activity} label="Heti pihenőnap" value={weekRestDate ? `0 ${t("maradt")}` : `1 ${t("elérhető")}`} detail="Ezen a héten" tone="stone" /></div>
-    <div className="dashboard-grid"><section className="card habits-card"><div className="card-heading"><div><div className="eyebrow">{t("MAI FÓKUSZ")}</div><h3>{t("A mai szokásaid")}</h3></div><span className="completion-pill">{isRestDay ? t("Pihenőnap") : `${dailyCompletion}% ${t("kész")}`}</span></div>{isRestDay ? <p className="rest-day-banner">{t("Pihenőnap – egyik napi szokás teljesítése sem kötelező.")}</p> : null}<div className="habit-list">{(Object.keys(habitLabels) as HabitId[]).filter((habit) => settings.habits[habit]).map((habit) => <HabitRow key={habit} habit={habit} log={log} settings={settings} onUpdate={(patch) => onUpdateLog(today, patch)} />)}</div><button className="text-button" type="button" onClick={() => onGoToDate(today)}>{t("Részletes napló megnyitása")} <ArrowRight size={15} /></button></section>
+    <div className="stat-grid"><StatCard icon={Flame} label="Napok" value={`${Math.max(1, elapsed)} ${t("nap")}`} detail="eltelt a kihívásból" tone="forest" /><StatCard icon={Droplets} label="Mai víz" value={`${water} L`} detail={`${t("cél")}: ${formatNumber(targets.waterLiters)} L`} tone="sage" /><StatCard icon={BookOpen} label="Olvasás" value={`${log.readingPages ?? 0} ${t("oldal")}`} detail={`${log.readingMinutes ?? 0} ${t("perc fókusz")}`} tone="moss" /><StatCard icon={Activity} label="Heti pihenőnap" value={weekRestDate ? `0 ${t("maradt")}` : `1 ${t("elérhető")}`} detail="Ezen a héten" tone="stone" /></div>
+    <div className="dashboard-grid"><section className="card habits-card"><div className="card-heading"><div><div className="eyebrow">{t("MAI FÓKUSZ")}</div><h3>{t("A mai szokásaid")}</h3></div><span className="completion-pill">{isRestDay ? t("Pihenőnap") : `${dailyCompletion}% ${t("kész")}`}</span></div>{isRestDay ? <p className="rest-day-banner">{t("Pihenőnap – egyik napi szokás teljesítése sem kötelező.")}</p> : null}{holiday ? <span className="holiday-badge">{t("Ünnepi mód aktív")}</span> : null}<div className="habit-list">{(Object.keys(habitLabels) as HabitId[]).filter((habit) => settings.habits[habit]).map((habit) => <HabitRow key={habit} habit={habit} log={log} settings={settings} date={today} targets={targets} onUpdate={(patch) => onUpdateLog(today, patch)} />)}</div><button className="text-button" type="button" onClick={() => onGoToDate(today)}>{t("Részletes napló megnyitása")} <ArrowRight size={15} /></button></section>
       <section className="side-stack"><div className="card next-picture-card"><div className="card-heading"><div><div className="eyebrow">{t(firstPictureDue ? "ELSŐ PROGRESS KÉP" : "KÖVETKEZŐ PROGRESS KÉP")}</div><h3>{t(firstPictureDue ? "Induló kép" : "Következő progress kép")}</h3></div><div className="round-icon"><ImagePlus size={20} /></div></div>{nextPicture ? <><div className="picture-date"><strong>{formatDate(nextPicture, { month: "long", day: "numeric" })}</strong><span>{firstPictureDue ? t("az indulás napja") : `${dayNumber(settings.startDate, nextPicture)}. ${t("nap")}`}</span></div><div className="picture-line"><span /><small>{firstPictureDue ? t("az indulás napja") : `${t("még")} ${Math.max(0, dayNumber(today, nextPicture))} ${t("nap")}`}</small></div></> : <p className="empty-copy">{t("Minden ütemezett kép megvan.")}</p>}</div><div className="card week-card"><div className="card-heading"><div><div className="eyebrow">{t("EZ A HÉT")}</div><h3>{t("Ezen a héten")}</h3></div><button className="more-button" type="button" onClick={() => onNavigate("progress")} aria-label={t("Haladás")}><MoreHorizontal size={20} /></button></div><div className="week-row"><span className="week-icon green"><Heart size={20} /></span><span><strong>{t("Öngondoskodás")}</strong><small>{selfCareThisWeek ? t("1 alkalom rögzítve") : t("Még nincs rögzítve")}</small></span><CheckCircle2 className="week-check" size={20} /></div><div className="week-row"><span className="week-icon sage"><Activity size={20} /></span><span><strong>{t("Pihenőnap")}</strong><small>{weekRestDate ? formatDate(weekRestDate, { month: "short", day: "numeric" }) : t("Ezen a héten még van pihenőnapod.")}</small></span><span className="week-status">{weekRestDate ? t("felhasználva") : t("elérhető")}</span></div></div></section></div>
-    <section className="bottom-grid"><div className="card tracker-card"><div className="card-heading"><div><div className="eyebrow">{t("A TELJES ÚT")}</div><h3>{t("75 napos áttekintő")}</h3></div><span className="muted small">{elapsed} / 75 {t("nap")}</span></div><div className="day-grid">{Array.from({ length: 75 }, (_, index) => { const date = addDays(settings.startDate, index); const status = statusForDay(date, settings, state.logs); return <button key={date} type="button" title={formatDate(date, { month: "long", day: "numeric" })} className={`day-tile ${status}`} onClick={() => onGoToDate(date)}><span>{index + 1}</span></button>; })}</div><div className="legend"><span><i className="dot complete" />{t("Kész")}</span><span><i className="dot current" />{t("Ma")}</span><span><i className="dot partial" />{t("Részben")}</span><span><i className="dot rest" />{t("Pihenőnap")}</span></div></div><div className="card meals-card"><div className="card-heading"><div><div className="eyebrow">{t("MAI TERV")}</div><h3>{t("Étkezések")}</h3></div><button className="text-button compact" type="button" onClick={() => onNavigate("planner")}>{t("Heti menü")} <ArrowRight size={14} /></button></div>{(["reggeli", "ebed", "vacsora"] as MealSlot[]).map((slot) => { const meal = todayMeals.find((assignment) => assignment.slot === slot); const recipe = meal ? getRecipe(state.batches.find((batch) => batch.id === meal.batchId)?.recipeId ?? "") : undefined; return <div className="meal-line" key={slot}><span className="meal-time">{slot === "reggeli" ? "08:00" : slot === "ebed" ? "12:30" : "19:00"}</span><span className={`meal-thumb ${slot}`}><Utensils size={15} /></span><span><strong>{recipe?.name ?? t("Még nincs betervezve")}</strong><small>{t(slot === "reggeli" ? "Reggeli" : slot === "ebed" ? "Ebéd" : "Vacsora")}</small></span>{meal ? <CheckCircle2 size={17} className="meal-done" /> : <button className="meal-add" type="button" onClick={() => onNavigate("planner")} aria-label={`${t("Étkezések")} ${t("hozzáadása")}`}><Plus size={15} /></button>}</div>; })}</div></section>
+    <section className="bottom-grid"><div className="card tracker-card"><div className="card-heading"><div><div className="eyebrow">{t("A TELJES ÚT")}</div><h3>{t("75 napos áttekintő")}</h3></div><span className="muted small">{elapsed} / 75 {t("nap")}</span></div><div className="day-grid">{Array.from({ length: 75 }, (_, index) => { const date = addDays(settings.startDate, index); const status = statusForDay(date, settings, state.logs); const holidayDay = status !== "rest" && holidayForDate(settings, date); const label = formatDate(date, { month: "long", day: "numeric" }); const title = holidayDay ? `${label} · ${t("Ünnepi mód")}` : status === "rest" ? `${label} · ${t("Pihenőnap")}` : label; return <button key={date} type="button" title={title} aria-label={title} className={`day-tile ${status}${holidayDay ? " holiday-day" : ""}`} onClick={() => onGoToDate(date)}><span>{index + 1}</span></button>; })}</div><div className="legend"><span><i className="dot complete" />{t("Kész")}</span><span><i className="dot current" />{t("Ma")}</span><span><i className="dot partial" />{t("Részben")}</span><span><i className="dot rest" />{t("Pihenőnap")}</span><span><i className="dot holiday-dot" />{t("Ünnepi mód")}</span></div></div><div className="card meals-card"><div className="card-heading"><div><div className="eyebrow">{t("MAI TERV")}</div><h3>{t("Étkezések")}</h3></div><button className="text-button compact" type="button" onClick={() => onNavigate("planner")}>{t("Heti menü")} <ArrowRight size={14} /></button></div>{(["reggeli", "ebed", "vacsora"] as MealSlot[]).map((slot) => { const meal = todayMeals.find((assignment) => assignment.slot === slot); const recipe = meal ? getRecipe(state.batches.find((batch) => batch.id === meal.batchId)?.recipeId ?? "") : undefined; return <div className="meal-line" key={slot}><span className="meal-time">{slot === "reggeli" ? "08:00" : slot === "ebed" ? "12:30" : "19:00"}</span><span className={`meal-thumb ${slot}`}><Utensils size={15} /></span><span><strong>{recipe?.name ?? t("Még nincs betervezve")}</strong><small>{t(slot === "reggeli" ? "Reggeli" : slot === "ebed" ? "Ebéd" : "Vacsora")}</small></span>{meal ? <CheckCircle2 size={17} className="meal-done" /> : <button className="meal-add" type="button" onClick={() => onNavigate("planner")} aria-label={`${t("Étkezések")} ${t("hozzáadása")}`}><Plus size={15} /></button>}</div>; })}</div></section>
   </div>;
 }
 
 function StatCard({ icon, label, value, detail, tone }: { icon: typeof Activity; label: string; value: string; detail: string; tone: string }) { const { t } = useLanguage(); const Icon = icon; return <div className="stat-card"><span className={`stat-icon ${tone}`}><Icon size={18} /></span><div><span>{t(label)}</span><strong>{value}</strong><small>{t(detail)}</small></div></div>; }
 
-function HabitRow({ habit, log, settings, onUpdate }: { habit: HabitId; log: DayLog; settings: ChallengeSettings; onUpdate: (patch: Partial<DayLog>) => void }) { const item = habitLabels[habit]; const Icon = item.icon; const complete = isDayHabitComplete(habit, log, settings); return <div className={`habit-row ${complete ? "complete" : ""}`}>{habit === "mindful" ? <button type="button" className={`habit-check ${complete ? "checked" : ""}`} onClick={() => onUpdate({ mindful: !complete })} aria-label={`${translate(item.title)} ${translate("bejelölése")}`}>{complete ? <Check size={15} /> : null}</button> : <span className={`habit-check status-only ${complete ? "checked" : ""}`} aria-label={`${translate(item.title)} ${complete ? translate("Teljesítve") : translate("Folyamatban")}`}>{complete ? <Check size={15} /> : null}</span>}<span className="habit-row-icon"><Icon size={18} /></span><span className="habit-row-copy"><strong>{translate(item.title)}</strong><small>{habit === "water" ? `${(log.water ?? 0).toFixed(2)} / ${settings.waterTarget} L` : habit === "reading" ? `${log.readingPages ?? 0} ${translate("oldal")} · ${log.readingMinutes ?? 0} ${translate("perc")}` : habit === "movement" ? `${log.exerciseMinutes ?? 0} / 30 ${translate("perc")}` : complete ? translate("Ma megvolt") : translate(item.detail)}</small></span>{habit === "water" ? <div className="habit-input-inline"><input type="number" min="0" step="0.25" value={log.water ?? ""} placeholder="0" onChange={(event) => onUpdate({ water: Number(event.target.value) })} /><span>L</span><button type="button" onClick={() => onUpdate({ water: Number(((log.water ?? 0) + 0.25).toFixed(2)) })}>+0,25</button></div> : habit === "reading" ? <div className="habit-inputs"><input aria-label={translate("Oldalak")} type="number" min="0" value={log.readingPages ?? ""} placeholder={translate("oldal")} onChange={(event) => onUpdate({ readingPages: Number(event.target.value) })} /><input aria-label={translate("Percek")} type="number" min="0" value={log.readingMinutes ?? ""} placeholder={translate("perc")} onChange={(event) => onUpdate({ readingMinutes: Number(event.target.value) })} /></div> : habit === "movement" ? <div className="habit-input-inline"><input type="number" min="0" value={log.exerciseMinutes ?? ""} placeholder="0" onChange={(event) => onUpdate({ exerciseMinutes: Number(event.target.value) })} /><span>{translate("perc")}</span></div> : null}</div>; }
+function HabitRow({ habit, log, settings, date, targets, onUpdate }: { habit: HabitId; log: DayLog; settings: ChallengeSettings; date: string; targets: DailyTargets; onUpdate: (patch: Partial<DayLog>) => void }) { const { t } = useLanguage(); const item = habitLabels[habit]; const Icon = item.icon; const complete = isDayHabitComplete(habit, log, settings, date); return <div className={`habit-row ${complete ? "complete" : ""}`}>{habit === "mindful" ? <button type="button" className={`habit-check ${complete ? "checked" : ""}`} onClick={() => onUpdate({ mindful: !complete })} aria-label={`${translate(item.title)} ${translate("bejelölése")}`}>{complete ? <Check size={15} /> : null}</button> : <span className={`habit-check status-only ${complete ? "checked" : ""}`} aria-label={`${translate(item.title)} ${complete ? translate("Teljesítve") : translate("Folyamatban")}`}>{complete ? <Check size={15} /> : null}</span>}<span className="habit-row-icon"><Icon size={18} /></span><span className="habit-row-copy"><strong>{translate(item.title)}</strong><small>{habit === "mindful" && complete ? t("Ma megvolt") : habitTargetSummary(habit, log, targets, t)}</small></span>{habit === "water" ? <div className="habit-input-inline"><input type="number" min="0" step="0.25" value={log.water ?? ""} placeholder="0" onChange={(event) => onUpdate({ water: Number(event.target.value) })} /><span>L</span><button type="button" onClick={() => onUpdate({ water: Number(((log.water ?? 0) + 0.25).toFixed(2)) })}>+0,25</button></div> : habit === "reading" ? <div className="habit-inputs"><input aria-label={translate("Oldalak")} type="number" min="0" value={log.readingPages ?? ""} placeholder={translate("oldal")} onChange={(event) => onUpdate({ readingPages: Number(event.target.value) })} /><input aria-label={translate("Percek")} type="number" min="0" value={log.readingMinutes ?? ""} placeholder={translate("perc")} onChange={(event) => onUpdate({ readingMinutes: Number(event.target.value) })} /></div> : habit === "movement" ? <div className="habit-input-inline"><input type="number" min="0" value={log.exerciseMinutes ?? ""} placeholder="0" onChange={(event) => onUpdate({ exerciseMinutes: Number(event.target.value) })} /><span>{translate("perc")}</span></div> : null}</div>; }
 
 function Journal({ state, date, onDateChange, onUpdateLog, onSetRestDay, onMoveRestDay, onBack }: { state: SoftState; date: string; onDateChange: (date: string) => void; onUpdateLog: (date: string, patch: Partial<DayLog>) => void; onSetRestDay: (date: string, value: boolean) => void; onMoveRestDay: (from: string, to: string) => void; onBack: () => void }) {
   const { t } = useLanguage();
   const settings = state.settings;
   const log = defaultLog(state.logs[date]);
   const number = dayNumber(settings.startDate, date);
-  const completion = completionForDay(log, settings);
+  const completion = completionForDay(log, settings, date);
   const isRestDay = Boolean(log.restDay);
+  const holiday = !isRestDay && holidayForDate(settings, date);
+  const targets = getEffectiveDailyTargets(settings, isRestDay ? undefined : date);
   const selfCare = log.selfCare;
   const challengeLogs = Object.fromEntries(Object.entries(state.logs).filter(([loggedDate]) => isChallengeDate(settings, loggedDate)));
   const restDate = restDayInWeek(date, challengeLogs);
@@ -582,15 +584,15 @@ function Journal({ state, date, onDateChange, onUpdateLog, onSetRestDay, onMoveR
   const choiceLabels = [{ id: "none", label: "Nem fogyasztottam" }, { id: "yes", label: "Fogyasztottam" }, { id: "unknown", label: "Nincs rögzítve" }];
   return <div className="page-enter"><PageHeader eyebrow="NAPI NAPLÓ" title={challengeDate ? `${number}. ${t("nap")}` : t("Napló csak a kihívás napjain érhető el")} description={formatDate(date, { weekday: "long", month: "long", day: "numeric" })} action={<div className="date-switcher"><button type="button" disabled={date <= settings.startDate} onClick={() => onDateChange(addDays(date, -1))} aria-label={t("Előző nap")}><ArrowLeft size={18} /></button><input type="date" min={settings.startDate} max={challengeEndDate(settings.startDate)} value={date} onChange={(event) => onDateChange(event.target.value)} /><button type="button" disabled={date >= challengeEndDate(settings.startDate)} onClick={() => onDateChange(addDays(date, 1))} aria-label={t("Következő nap")}><ArrowRight size={18} /></button></div>} />
     <div className="journal-layout"><div><div className="journal-summary card"><div className="journal-summary-ring"><strong>{isRestDay ? t("Pihenőnap") : `${completion}%`}</strong><span>{isRestDay ? t("nincs kötelező szokás") : t("teljesítve")}</span></div><div><div className="eyebrow">{t("NAPI ÖSSZEFOGLALÓ")}</div><h3>{t(isRestDay ? "Pihenőnap" : completion === 100 ? "Napló kész" : completion > 0 ? "Folyamatban" : "Még nincs bejegyzés")}</h3></div><button type="button" className="secondary-button" onClick={onBack}>{t("Áttekintés")}</button></div>
-      <section className="card journal-card"><div className="card-heading"><div><div className="eyebrow">{t("SZOKÁSOK")}</div><h3>{t("Mai alapok")}</h3></div><span className="completion-pill">{isRestDay ? t("Pihenőnap") : `${completion}%`}</span></div>{isRestDay ? <p className="rest-day-banner">{t("Pihenőnap – egyik napi szokás teljesítése sem kötelező.")}</p> : null}<div className="journal-habit-grid">{(Object.keys(habitLabels) as HabitId[]).filter((habit) => settings.habits[habit]).map((habit) => <JournalHabit key={habit} habit={habit} log={log} settings={settings} editable={editable} onUpdate={set} />)}</div></section>
+      <section className="card journal-card"><div className="card-heading"><div><div className="eyebrow">{t("SZOKÁSOK")}</div><h3>{t("Mai alapok")}</h3></div><span className="completion-pill">{isRestDay ? t("Pihenőnap") : `${completion}%`}</span></div>{isRestDay ? <p className="rest-day-banner">{t("Pihenőnap – egyik napi szokás teljesítése sem kötelező.")}</p> : null}{holiday ? <span className="holiday-badge">{t("Ünnepi mód aktív")}</span> : null}<div className="journal-habit-grid">{(Object.keys(habitLabels) as HabitId[]).filter((habit) => settings.habits[habit]).map((habit) => <JournalHabit key={habit} habit={habit} log={log} settings={settings} date={date} targets={targets} editable={editable} onUpdate={set} />)}</div></section>
       <section className="card journal-card"><div className="card-heading"><div><div className="eyebrow">{t("MOZGÁS")}</div><h3>{t("Mozgás")}</h3></div><span className="round-icon"><Activity size={20} /></span></div><div className="form-grid three"><Field label="Időtartam (perc)"><input disabled={!editable} type="number" min="0" value={log.exerciseMinutes ?? ""} placeholder="30" onChange={(event) => set({ exerciseMinutes: Number(event.target.value) })} /></Field><Field label="Típus"><input disabled={!editable} value={log.exerciseType ?? ""} placeholder={t("pl. séta, jóga")} onChange={(event) => set({ exerciseType: event.target.value })} /></Field></div><div className="rest-day-control"><div><strong>{t("Pihenőnap")}</strong><small>{restDayCopy}</small></div><button type="button" className="secondary-button" disabled={!challengeDate || challengePhase(settings) !== "active"} onClick={toggleRestDay}>{restDayAction}</button></div></section>
       <section className="card journal-card"><div className="card-heading"><div><div className="eyebrow">{t("ÖNGONDOSKODÁS")}</div><h3>{t("Öngondoskodás")}</h3></div><span className="round-icon"><Heart size={20} /></span></div><Field label="Milyen tevékenység esett jól?" className="full-field"><input disabled={!editable} value={selfCare ?? ""} placeholder={t("pl. hosszú fürdő, bőrápolás, séta")} onChange={(event) => set({ selfCare: event.target.value })} /></Field></section></div>
-      <aside className="journal-side"><section className="card water-detail"><div className="eyebrow">{t("VÍZKÖVETÉS")}</div><div className="water-big"><Droplets size={23} /><strong>{(log.water ?? 0).toFixed(2)}</strong><span>/ {settings.waterTarget} L</span></div><ProgressBar value={((log.water ?? 0) / settings.waterTarget) * 100} /><div className="quick-adds"><button type="button" disabled={!editable} onClick={() => set({ water: Number(((log.water ?? 0) + 0.25).toFixed(2)) })}>+ 0,25 L</button><button type="button" disabled={!editable} onClick={() => set({ water: Number(((log.water ?? 0) + 0.5).toFixed(2)) })}>+ 0,5 L</button></div></section><section className="card alcohol-card"><div className="card-heading"><div><div className="eyebrow">{t("ALKOHOL")}</div><h3>{t("Alkoholfogyasztás")}</h3></div><span className="round-icon muted-icon"><Wine size={20} /></span></div><div className="choice-stack">{choiceLabels.map((choice) => <label key={choice.id} className="radio-row"><input disabled={!editable} type="radio" name={`alcohol-${date}`} checked={(log.alcohol ?? "unknown") === choice.id} onChange={() => set({ alcohol: choice.id as DayLog["alcohol"] })} /><span>{t(choice.label)}</span></label>)}</div>{log.alcohol === "yes" ? <Field label="Alkalom / megjegyzés"><input disabled={!editable} value={log.alcoholOccasion ?? ""} placeholder={t("pl. születésnap")} onChange={(event) => set({ alcoholOccasion: event.target.value })} /></Field> : null}</section><section className="card notes-card"><h3>{t("Napi jegyzet")}</h3><textarea disabled={!editable} value={log.notes ?? ""} placeholder={t("Mi maradt meg ebből a napból?")} onChange={(event) => set({ notes: event.target.value })} /></section></aside>
+      <aside className="journal-side"><section className="card water-detail"><div className="eyebrow">{t("VÍZKÖVETÉS")}</div><div className="water-big"><Droplets size={23} /><strong>{formatNumber(log.water ?? 0)}</strong><span>/ {formatNumber(targets.waterLiters)} L</span></div><ProgressBar value={((log.water ?? 0) / targets.waterLiters) * 100} /><div className="quick-adds"><button type="button" disabled={!editable} onClick={() => set({ water: Number(((log.water ?? 0) + 0.25).toFixed(2)) })}>+ 0,25 L</button><button type="button" disabled={!editable} onClick={() => set({ water: Number(((log.water ?? 0) + 0.5).toFixed(2)) })}>+ 0,5 L</button></div></section><section className="card alcohol-card"><div className="card-heading"><div><div className="eyebrow">{t("ALKOHOL")}</div><h3>{t("Alkoholfogyasztás")}</h3></div><span className="round-icon muted-icon"><Wine size={20} /></span></div><div className="choice-stack">{choiceLabels.map((choice) => <label key={choice.id} className="radio-row"><input disabled={!editable} type="radio" name={`alcohol-${date}`} checked={(log.alcohol ?? "unknown") === choice.id} onChange={() => set({ alcohol: choice.id as DayLog["alcohol"] })} /><span>{t(choice.label)}</span></label>)}</div>{log.alcohol === "yes" ? <Field label="Alkalom / megjegyzés"><input disabled={!editable} value={log.alcoholOccasion ?? ""} placeholder={t("pl. születésnap")} onChange={(event) => set({ alcoholOccasion: event.target.value })} /></Field> : null}</section><section className="card notes-card"><h3>{t("Napi jegyzet")}</h3><textarea disabled={!editable} value={log.notes ?? ""} placeholder={t("Mi maradt meg ebből a napból?")} onChange={(event) => set({ notes: event.target.value })} /></section></aside>
     </div>
   </div>;
 }
 
-function JournalHabit({ habit, log, settings, editable, onUpdate }: { habit: HabitId; log: DayLog; settings: ChallengeSettings; editable: boolean; onUpdate: (patch: Partial<DayLog>) => void }) { const item = habitLabels[habit]; const complete = isDayHabitComplete(habit, log, settings); return <div className="journal-habit"><div className={`journal-habit-icon ${habit}`}><AppIcon icon={item.icon} size={18} /></div><div><strong>{translate(item.title)}</strong><small>{complete ? translate("Teljesítve") : translate(item.detail)}</small></div>{habit === "mindful" ? <button className={`habit-check ${complete ? "checked" : ""}`} disabled={!editable} type="button" onClick={() => onUpdate({ mindful: !complete })} aria-label={`${translate(item.title)} ${translate("bejelölése")}`}>{complete ? <Check size={15} /> : null}</button> : <span className={`habit-check status-only ${complete ? "checked" : ""}`} aria-label={`${translate(item.title)} ${complete ? translate("Teljesítve") : translate("Folyamatban")}`}>{complete ? <Check size={15} /> : null}</span>}{habit === "reading" ? <div className="journal-number-inputs"><input disabled={!editable} type="number" min="0" value={log.readingPages ?? ""} placeholder={translate("oldal")} onChange={(event) => onUpdate({ readingPages: Number(event.target.value) })} /><input disabled={!editable} type="number" min="0" value={log.readingMinutes ?? ""} placeholder={translate("perc")} onChange={(event) => onUpdate({ readingMinutes: Number(event.target.value) })} /></div> : null}</div>; }
+function JournalHabit({ habit, log, settings, date, targets, editable, onUpdate }: { habit: HabitId; log: DayLog; settings: ChallengeSettings; date: string; targets: DailyTargets; editable: boolean; onUpdate: (patch: Partial<DayLog>) => void }) { const { t } = useLanguage(); const item = habitLabels[habit]; const complete = isDayHabitComplete(habit, log, settings, date); return <div className="journal-habit"><div className={`journal-habit-icon ${habit}`}><AppIcon icon={item.icon} size={18} /></div><div><strong>{translate(item.title)}</strong><small>{habit === "mindful" && complete ? t("Teljesítve") : habitTargetSummary(habit, log, targets, t)}</small></div>{habit === "mindful" ? <button className={`habit-check ${complete ? "checked" : ""}`} disabled={!editable} type="button" onClick={() => onUpdate({ mindful: !complete })} aria-label={`${translate(item.title)} ${translate("bejelölése")}`}>{complete ? <Check size={15} /> : null}</button> : <span className={`habit-check status-only ${complete ? "checked" : ""}`} aria-label={`${translate(item.title)} ${complete ? translate("Teljesítve") : translate("Folyamatban")}`}>{complete ? <Check size={15} /> : null}</span>}{habit === "reading" ? <div className="journal-number-inputs"><input disabled={!editable} type="number" min="0" value={log.readingPages ?? ""} placeholder={translate("oldal")} onChange={(event) => onUpdate({ readingPages: Number(event.target.value) })} /><input disabled={!editable} type="number" min="0" value={log.readingMinutes ?? ""} placeholder={translate("perc")} onChange={(event) => onUpdate({ readingMinutes: Number(event.target.value) })} /></div> : null}</div>; }
 
 
 function CalendarView({ state, calendarDate, onCalendarDate, onGoToDate, onSetRestDay, onMoveRestDay }: { state: SoftState; calendarDate: Date; onCalendarDate: (date: Date) => void; onGoToDate: (date: string) => void; onSetRestDay: (date: string, value: boolean) => void; onMoveRestDay: (from: string, to: string) => void }) {
@@ -620,7 +622,7 @@ function CalendarView({ state, calendarDate, onCalendarDate, onGoToDate, onSetRe
   };
   const calendarLocale = locale === "hu" ? "hu-HU" : "en-GB";
   return <div className="page-enter"><PageHeader eyebrow="NAPTÁR" title="Naptár" action={<div className="calendar-controls"><button className="secondary-button" type="button" onClick={() => onCalendarDate(new Date())}>{t("Ma")}</button><button className="icon-button" type="button" onClick={() => onCalendarDate(new Date(year, month - 1, 1))} aria-label={t("Előző hónap")}><ArrowLeft size={18} /></button><button className="icon-button" type="button" onClick={() => onCalendarDate(new Date(year, month + 1, 1))} aria-label={t("Következő hónap")}><ArrowRight size={18} /></button></div>} />
-    <div className="calendar-layout"><section className="card calendar-card"><div className="calendar-month"><h3>{new Intl.DateTimeFormat(calendarLocale, { month: "long", year: "numeric" }).format(calendarDate)}</h3><div className="calendar-legend"><span><i className="event-dot challenge" />{t("kihívás")}</span><span><i className="event-dot meal" />{t("étkezés")}</span><span><i className="event-dot photo" />{t("progress kép")}</span></div></div><div className="calendar-weekdays">{fullWeekdayNames.map((day) => <span key={day}>{locale === "hu" ? day : new Intl.DateTimeFormat(calendarLocale, { weekday: "short" }).format(new Date(2024, 0, 1 + fullWeekdayNames.indexOf(day)))}</span>)}</div><div className="calendar-grid">{cells.map((day, index) => { if (day < 1 || day > days) return <div className="calendar-cell blank" key={`blank-${index}`} />; const date = `${year}-${`${month + 1}`.padStart(2, "0")}-${`${day}`.padStart(2, "0")}`; const dayAssignments = assignmentsForDate(date); const isToday = date === localDateString(); const isBeforeStart = state.settings.active && date < state.settings.startDate; const isPicture = progressPictureDays(state.settings).includes(date); const status = state.settings.active ? statusForDay(date, state.settings, state.logs) : "future"; const restDate = restDayInWeek(date, challengeLogs); const restIsAvailable = isChallengeDate(date) && (!restDate || restDate === date); return <div className={`calendar-cell ${isToday ? "today" : ""} ${isBeforeStart ? "before-start" : ""} ${state.logs[date]?.restDay ? "rest-day" : ""}`} key={date}><button type="button" className="calendar-date-button" onClick={() => onGoToDate(date)}><div className="cell-date"><strong>{day}</strong>{status === "complete" ? <CheckCircle2 size={17} /> : null}</div>{isPicture ? <span className="calendar-event photo-event"><ImagePlus size={13} /> {t("kép")}</span> : null}{dayAssignments.slice(0, 2).map((assignment) => { const batch = state.batches.find((item) => item.id === assignment.batchId); const rawRecipe = state.recipes.find((item) => item.id === batch?.recipeId); const recipe = rawRecipe ? localizeRecipe(rawRecipe, locale) : undefined; return <span key={assignment.id} className="calendar-event meal-event"><Utensils size={13} />{recipe?.name}</span>; })}</button><button type="button" className={`calendar-rest-toggle ${state.logs[date]?.restDay ? "active" : ""}`} disabled={!isChallengeDate(date) || !restManagementAllowed} onClick={() => toggleRestDay(date)}>{state.logs[date]?.restDay ? t("Pihenőnap") : restIsAvailable ? t("Pihenőnapnak jelölöm") : t("Pihenőnap áthelyezése ide")}</button></div>; })}</div></section><aside className="calendar-side"><div className="card agenda-card"><div className="eyebrow">{t("KÖVETKEZŐ ESEMÉNYEK")}</div><h3>{t("Ezen a héten")}</h3>{progressPictureDays(state.settings).filter((date) => date >= localDateString()).slice(0, 2).map((date) => <button type="button" className="agenda-item" key={date} onClick={() => onGoToDate(date)}><span className="agenda-date"><strong>{parseLocalDate(date).getDate()}</strong><small>{formatDate(date, { weekday: "short" })}</small></span><span><strong>{t("Progress kép")}</strong><small>{dayNumber(state.settings.startDate, date)}. {t("nap")} · {t("ütemezett")}</small></span><ImagePlus size={18} /></button>)}<button type="button" className="agenda-item" onClick={() => onGoToDate(localDateString())}><span className="agenda-date lavender-date"><CalendarDays size={19} /></span><span><strong>{t("Mai napló")}</strong><small>{t("Napi napló megnyitása")}</small></span><ArrowRight size={18} /></button></div></aside></div>
+    <div className="calendar-layout"><section className="card calendar-card"><div className="calendar-month"><h3>{new Intl.DateTimeFormat(calendarLocale, { month: "long", year: "numeric" }).format(calendarDate)}</h3><div className="calendar-legend"><span><i className="event-dot challenge" />{t("kihívás")}</span><span><i className="event-dot meal" />{t("étkezés")}</span><span><i className="event-dot photo" />{t("progress kép")}</span></div></div><div className="calendar-weekdays">{fullWeekdayNames.map((day) => <span key={day}>{locale === "hu" ? day : new Intl.DateTimeFormat(calendarLocale, { weekday: "short" }).format(new Date(2024, 0, 1 + fullWeekdayNames.indexOf(day)))}</span>)}</div><div className="calendar-grid">{cells.map((day, index) => { if (day < 1 || day > days) return <div className="calendar-cell blank" key={`blank-${index}`} />; const date = `${year}-${`${month + 1}`.padStart(2, "0")}-${`${day}`.padStart(2, "0")}`; const dayAssignments = assignmentsForDate(date); const isToday = date === localDateString(); const isBeforeStart = state.settings.active && date < state.settings.startDate; const isPicture = progressPictureDays(state.settings).includes(date); const status = state.settings.active ? statusForDay(date, state.settings, state.logs) : "future"; const holidayDay = status !== "rest" && holidayForDate(state.settings, date); const restDate = restDayInWeek(date, challengeLogs); const restIsAvailable = isChallengeDate(date) && (!restDate || restDate === date); return <div className={`calendar-cell ${isToday ? "today" : ""} ${isBeforeStart ? "before-start" : ""} ${status === "rest" ? "rest-day" : ""}`} key={date}><button type="button" className="calendar-date-button" onClick={() => onGoToDate(date)}><div className="cell-date"><strong>{day}</strong>{status === "complete" ? <CheckCircle2 size={17} /> : null}</div>{holidayDay ? <span className="calendar-event holiday-badge">{t("Ünnepi mód")}</span> : null}{isPicture ? <span className="calendar-event photo-event"><ImagePlus size={13} /> {t("kép")}</span> : null}{dayAssignments.slice(0, 2).map((assignment) => { const batch = state.batches.find((item) => item.id === assignment.batchId); const rawRecipe = state.recipes.find((item) => item.id === batch?.recipeId); const recipe = rawRecipe ? localizeRecipe(rawRecipe, locale) : undefined; return <span key={assignment.id} className="calendar-event meal-event"><Utensils size={13} />{recipe?.name}</span>; })}</button><button type="button" className={`calendar-rest-toggle ${state.logs[date]?.restDay ? "active" : ""}`} disabled={!isChallengeDate(date) || !restManagementAllowed} onClick={() => toggleRestDay(date)}>{state.logs[date]?.restDay ? t("Pihenőnap") : restIsAvailable ? t("Pihenőnapnak jelölöm") : t("Pihenőnap áthelyezése ide")}</button></div>; })}</div></section><aside className="calendar-side"><div className="card agenda-card"><div className="eyebrow">{t("KÖVETKEZŐ ESEMÉNYEK")}</div><h3>{t("Ezen a héten")}</h3>{progressPictureDays(state.settings).filter((date) => date >= localDateString()).slice(0, 2).map((date) => <button type="button" className="agenda-item" key={date} onClick={() => onGoToDate(date)}><span className="agenda-date"><strong>{parseLocalDate(date).getDate()}</strong><small>{formatDate(date, { weekday: "short" })}</small></span><span><strong>{t("Progress kép")}</strong><small>{dayNumber(state.settings.startDate, date)}. {t("nap")} · {t("ütemezett")}</small></span><ImagePlus size={18} /></button>)}<button type="button" className="agenda-item" onClick={() => onGoToDate(localDateString())}><span className="agenda-date lavender-date"><CalendarDays size={19} /></span><span><strong>{t("Mai napló")}</strong><small>{t("Napi napló megnyitása")}</small></span><ArrowRight size={18} /></button></div></aside></div>
   </div>;
 }
 
@@ -838,19 +840,14 @@ function PlannerView({ state, week, onWeekChange, onUpdate }: { state: SoftState
 function ProgressView({ state, elapsed, phase, onDeletePhoto }: { state: SoftState; elapsed: number; phase: ChallengePhase; onDeletePhoto: (photoId: string) => void }) {
   const { locale, t } = useLanguage();
   if (phase === "upcoming") return <div className="page-enter"><PageHeader eyebrow={t("HALADÁS")} title={t("A kihívásod még nem indult el")} description={t("A haladásod itt jelenik meg, amikor a napi követés elindul.")} /><section className="card upcoming-message-card"><h3>{t("A kihívás még nem kezdődött el.")}</h3><p className="muted">{t("A tervezett étkezéseid ettől függetlenül megmaradnak és frissülnek.")}</p></section></div>;
-  const challengeLogs = Object.entries(state.logs).filter(([date]) => isChallengeLogDate(state.settings, date)).map(([, log]) => log);
-  const restDays = challengeLogs.filter((log) => log.restDay).length;
-  const logs = challengeLogs.filter((log) => !log.restDay);
-  const completed = logs.filter((log) => completionForDay(log, state.settings) === 100).length;
-  const partial = logs.filter((log) => { const value = completionForDay(log, state.settings); return value > 0 && value < 100; }).length;
-  const waterDays = logs.filter((log) => (log.water ?? 0) >= state.settings.waterTarget);
+  const { rest: restDays, complete: completed, partial, waterDays, logs } = challengeProgress(state);
   const avgWater = logs.length ? logs.reduce((sum, log) => sum + (log.water ?? 0), 0) / logs.length : 0;
   const totalReading = logs.reduce((sum, log) => sum + (log.readingPages ?? 0), 0);
   const totalMinutes = logs.reduce((sum, log) => sum + (log.readingMinutes ?? 0), 0);
   const exerciseMinutes = logs.reduce((sum, log) => sum + (log.exerciseMinutes ?? 0), 0);
   const alcoholDays = logs.filter((log) => log.alcohol === "yes").length;
   const number = new Intl.NumberFormat(locale === "hu" ? "hu-HU" : "en-GB", { maximumFractionDigits: 2, minimumFractionDigits: 2 });
-  return <div className="page-enter"><PageHeader eyebrow="HALADÁS" title="Haladás" action={<div className="progress-pill"><Leaf size={17} /> {elapsed} {t("nap")}</div>} /><div className="progress-overview-grid"><div className="card progress-overview-card"><div className="eyebrow">{t("KÉP A KIHÍVÁSRÓL")}</div><div className="big-stat"><strong>{Math.round((elapsed / 75) * 100)}%</strong><span>{t("időben eltelt")}</span></div><ProgressBar value={(elapsed / 75) * 100} /><div className="progress-mini-stats"><span><strong>{completed}</strong> {t("teljes nap")}</span><span><strong>{partial}</strong> {t("részleges")}</span><span><strong>{restDays}</strong> {t("Pihenőnap")}</span></div></div><div className="card metric-highlight lavender-highlight"><span className="round-icon"><Droplets size={20} /></span><div><small>{t("Átlagos vízbevitel")}</small><strong>{number.format(avgWater)} L</strong><span>{waterDays.length} {t("napon elérted a célt")}</span></div></div><div className="card metric-highlight peach-highlight"><span className="round-icon"><Activity size={20} /></span><div><small>{t("Összes mozgás")}</small><strong>{exerciseMinutes} {t("perc")}</strong><span>{logs.filter((log) => (log.exerciseMinutes ?? 0) > 0).length} {t("aktív nap")}</span></div></div></div><div className="stats-grid"><section className="card chart-card"><div className="card-heading"><div><div className="eyebrow">{t("VÍZBEVITEL")}</div><h3>{t("Vízbevitel az elmúlt napokban")}</h3></div><span className="chart-value">{waterDays.length} / {logs.length || 0} {t("nap")}</span></div><div className="bar-chart">{Array.from({ length: 14 }, (_, index) => { const date = addDays(localDateString(), index - 13); const value = isChallengeLogDate(state.settings, date) && !state.logs[date]?.restDay ? state.logs[date]?.water ?? 0 : 0; return <div className="bar-column" key={date}><div className="bar-wrap"><div className="bar" style={{ height: `${Math.max(8, Math.min(100, (value / state.settings.waterTarget) * 100))}%` }} /></div><span>{parseLocalDate(date).getDate()}</span></div>; })}</div></section><section className="card reading-card"><div className="card-heading"><div><div className="eyebrow">{t("OLVASÁS")}</div><h3>{t("Olvasási idő")}</h3></div><BookOpen size={21} className="muted-icon" /></div><div className="reading-stats"><div><strong>{totalReading}</strong><span>{t("oldal összesen")}</span></div><div><strong>{totalMinutes}</strong><span>{t("perc összesen")}</span></div></div></section><section className="card history-card"><div className="card-heading"><div><div className="eyebrow">{t("ALKOHOL")}</div><h3>{t("Alkoholfogyasztás")}</h3></div></div><div className="alcohol-stat"><div className="alcohol-stat-ring"><strong>{alcoholDays}</strong><span>{t("nap")}</span></div><div><strong>{t("Fogyasztással jelölt napok")}</strong></div></div></section><section className="card photos-card"><div className="card-heading"><div><div className="eyebrow">{t("PROGRESS KÉPEK")}</div><h3>{t("Progress képek")}</h3></div><ImagePlus size={21} className="muted-icon" /></div><div className="photo-strip">{state.photos.length ? state.photos.slice(-4).map((photo) => <div className="photo-tile" key={photo.id}>{photo.dataUrl ? <Image src={photo.dataUrl} alt={t("Progress kép")} fill sizes="74px" unoptimized /> : <ImagePlus size={18} />}<small>{formatDate(photo.date)}</small><button type="button" className="photo-delete" onClick={() => { if (window.confirm(t("Törlöd ezt a progress képet?"))) onDeletePhoto(photo.id); }} aria-label={`${t("Progress kép")} ${t("Törlés")} ${formatDate(photo.date)}`}><Trash2 size={14} /></button></div>) : <div className="photo-empty"><ImagePlus size={22} /><span>{t("Az első képed még vár rád.")}</span></div>}</div></section></div></div>;
+  return <div className="page-enter"><PageHeader eyebrow="HALADÁS" title="Haladás" action={<div className="progress-pill"><Leaf size={17} /> {elapsed} {t("nap")}</div>} /><div className="progress-overview-grid"><div className="card progress-overview-card"><div className="eyebrow">{t("KÉP A KIHÍVÁSRÓL")}</div><div className="big-stat"><strong>{Math.round((elapsed / 75) * 100)}%</strong><span>{t("időben eltelt")}</span></div><ProgressBar value={(elapsed / 75) * 100} /><div className="progress-mini-stats"><span><strong>{completed}</strong> {t("teljes nap")}</span><span><strong>{partial}</strong> {t("részleges")}</span><span><strong>{restDays}</strong> {t("Pihenőnap")}</span></div></div><div className="card metric-highlight lavender-highlight"><span className="round-icon"><Droplets size={20} /></span><div><small>{t("Átlagos vízbevitel")}</small><strong>{number.format(avgWater)} L</strong><span>{waterDays} {t("napon elérted a célt")}</span></div></div><div className="card metric-highlight peach-highlight"><span className="round-icon"><Activity size={20} /></span><div><small>{t("Összes mozgás")}</small><strong>{exerciseMinutes} {t("perc")}</strong><span>{logs.filter((log) => (log.exerciseMinutes ?? 0) > 0).length} {t("aktív nap")}</span></div></div></div><div className="stats-grid"><section className="card chart-card"><div className="card-heading"><div><div className="eyebrow">{t("VÍZBEVITEL")}</div><h3>{t("Vízbevitel az elmúlt napokban")}</h3></div><span className="chart-value">{waterDays} / {logs.length || 0} {t("nap")}</span></div><div className="bar-chart">{Array.from({ length: 14 }, (_, index) => { const date = addDays(localDateString(), index - 13); const dayLog = state.logs[date]; const tracked = isChallengeLogDate(state.settings, date) && !dayLog?.restDay; const value = tracked ? dayLog?.water ?? 0 : 0; const target = getEffectiveDailyTargets(state.settings, tracked ? date : undefined).waterLiters; const title = `${formatDate(date)} · ${dayLog?.restDay ? t("Pihenőnap") : `${formatNumber(value)} / ${formatNumber(target)} L`}`; return <div className="bar-column" key={date} title={title}><div className="bar-wrap"><div className="bar" style={{ height: `${Math.max(8, Math.min(100, (value / target) * 100))}%` }} /></div><span>{parseLocalDate(date).getDate()}</span></div>; })}</div></section><section className="card reading-card"><div className="card-heading"><div><div className="eyebrow">{t("OLVASÁS")}</div><h3>{t("Olvasási idő")}</h3></div><BookOpen size={21} className="muted-icon" /></div><div className="reading-stats"><div><strong>{totalReading}</strong><span>{t("oldal összesen")}</span></div><div><strong>{totalMinutes}</strong><span>{t("perc összesen")}</span></div></div></section><section className="card history-card"><div className="card-heading"><div><div className="eyebrow">{t("ALKOHOL")}</div><h3>{t("Alkoholfogyasztás")}</h3></div></div><div className="alcohol-stat"><div className="alcohol-stat-ring"><strong>{alcoholDays}</strong><span>{t("nap")}</span></div><div><strong>{t("Fogyasztással jelölt napok")}</strong></div></div></section><section className="card photos-card"><div className="card-heading"><div><div className="eyebrow">{t("PROGRESS KÉPEK")}</div><h3>{t("Progress képek")}</h3></div><ImagePlus size={21} className="muted-icon" /></div><div className="photo-strip">{state.photos.length ? state.photos.slice(-4).map((photo) => <div className="photo-tile" key={photo.id}>{photo.dataUrl ? <Image src={photo.dataUrl} alt={t("Progress kép")} fill sizes="74px" unoptimized /> : <ImagePlus size={18} />}<small>{formatDate(photo.date)}</small><button type="button" className="photo-delete" onClick={() => { if (window.confirm(t("Törlöd ezt a progress képet?"))) onDeletePhoto(photo.id); }} aria-label={`${t("Progress kép")} ${t("Törlés")} ${formatDate(photo.date)}`}><Trash2 size={14} /></button></div>) : <div className="photo-empty"><ImagePlus size={22} /><span>{t("Az első képed még vár rád.")}</span></div>}</div></section></div></div>;
 }
 
 const MAX_PROGRESS_PHOTO_BYTES = 8 * 1024 * 1024;

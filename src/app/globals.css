@@ -170,6 +170,19 @@ svg { flex: 0 0 auto; }
 .bottom-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(340px, .75fr); gap: 20px; margin-top: 20px; }
 .tracker-card, .meals-card { min-height: 280px; }
 .day-grid { display: grid; grid-template-columns: repeat(15, minmax(30px, 1fr)); gap: 8px; margin-top: 24px; }
+.holiday-badge { display: inline-block; width: fit-content; padding: 3px 8px; border-radius: var(--radius-sm); color: var(--forest-deep); background: var(--forest-soft); font-size: 13px; font-weight: 700; }
+.holiday-dot { background: #ad7843; }
+.day-tile.holiday-day { position: relative; }
+.day-tile.holiday-day::after { position: absolute; inset: auto auto 3px; width: 5px; height: 5px; border-radius: 50%; background: #ad7843; content: ""; }
+.holiday-settings { min-width: 0; }
+.holiday-form, .holiday-periods, .holiday-periods li { display: grid; gap: 12px; }
+.holiday-periods { margin: 0 0 16px; padding: 0; list-style: none; }
+.holiday-periods li, .holiday-form { padding-top: 14px; border-top: 1px solid var(--line); }
+.holiday-periods small { color: var(--muted); }
+.holiday-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: 12px; }
+.holiday-fields input { min-width: 0; width: 100%; }
+.holiday-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.onboarding-form > .secondary-button { margin-bottom: 20px; }
 .day-tile { min-width: 0; aspect-ratio: 1; display: grid; place-items: center; border: 1px solid transparent; border-radius: 7px; color: var(--muted); background: #edf1eb; font-size: 13px; font-weight: 700; }
 .day-tile:hover { border-color: var(--sage); background: var(--forest-soft); }
 .day-tile.complete { color: #fff; background: var(--forest); }.day-tile.current { color: var(--forest-deep); border-color: var(--forest); background: var(--moss); }.day-tile.partial { color: #805d27; background: #f5e6c9; }.day-tile.rest { color: #4b4d86; background: #e9e8f8; }.day-tile.incomplete { color: var(--muted-light); background: #edf1eb; }

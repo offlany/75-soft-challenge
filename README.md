@@ -118,6 +118,12 @@ https://offlany.github.io/75-soft-challenge/
 
 The Pages app remains fully usable in guest mode with IndexedDB. An optional Firebase configuration enables Google sign-in, user-scoped Firestore synchronization, offline Firestore caching, and an explicit local/cloud migration flow. Progress-picture image data remains browser-local; only its date and note are synchronized. See [`FIREBASE_SETUP.md`](FIREBASE_SETUP.md) for Firebase setup, GitHub Actions secrets, security rules, and emulator tests.
 
+On a new browser, choose **Continue with Google** and use the same account as on your other device. Being signed into Chrome does not sign you into the app. If a managed browser blocks the popup or required storage, retry with popups allowed or use another browser profile. During setup, **Back to sign-in options** returns to the welcome screen without starting a challenge.
+
+### Holiday mode
+
+In Settings, add a holiday period for one day or a range within the 75-day challenge. Leave any goal field blank to keep its normal target. Reading still counts by either pages or minutes. Holiday goals apply on the selected dates only; a weekly rest day still takes precedence. Holiday periods are included in browser storage, Firestore, and JSON backups.
+
 
 ## Persistence and data flow
 

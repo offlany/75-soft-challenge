@@ -1,4 +1,4 @@
-import { collection as firestoreCollection, doc, getDocs, onSnapshot, query, serverTimestamp, setDoc, writeBatch, type Firestore } from "firebase/firestore";
+import { collection as firestoreCollection, doc, getDocs, onSnapshot, query, runTransaction, serverTimestamp, writeBatch, type Firestore } from "firebase/firestore";
 import { createInitialState, seedRecipes, type AppLocale, type SoftState } from "./soft-challenge";
 import { parseSoftState } from "./soft-state-io";
 
@@ -124,11 +124,11 @@ function arrayRecords<T>(records: CloudRecordMap, collection: CloudCollection): 
 }
 
 export function hasLiveCloudRecords(records: CloudRecordMap): boolean {
-  return [...records.values()].some((record) => !record.envelope.deleted);
+  return [...records.values()].some((record) => !record.envelope.deleted && !(record.collection === "meta" && record.id === "preferences"));
 }
 
 export function isUnavailableCloudSnapshot(snapshot: CloudSnapshot): boolean {
-  return snapshot.fromCache && !hasLiveCloudRecords(snapshot.records);
+  return (snapshot.fromCache || snapshot.hasPendingWrites) && !snapshot.state?.settings.active;
 }
 
 export function cloudLocale(records: CloudRecordMap): AppLocale | null {
@@ -201,16 +201,16 @@ export async function loadCloudSnapshot(db: Firestore, uid: string, fallbackStat
   const records = new Map<CloudRecordKey, CloudRecord>();
   let fromCache = false;
   let hasPendingWrites = false;
-  for (const collectionName of CLOUD_COLLECTIONS) {
-    const snapshot = await getDocs(query(firestoreCollection(db, "users", uid, collectionName)));
+  const snapshots = await Promise.all(CLOUD_COLLECTIONS.map((name) => getDocs(query(firestoreCollection(db, "users", uid, name)))));
+  snapshots.forEach((snapshot, index) => {
     fromCache ||= snapshot.metadata.fromCache;
     hasPendingWrites ||= snapshot.metadata.hasPendingWrites;
-    mergeRecordMaps(records, readFirestoreRecords(collectionName, snapshot.docs));
-  }
+    mergeRecordMaps(records, readFirestoreRecords(CLOUD_COLLECTIONS[index], snapshot.docs));
+  });
   return { records, state: recordsToState(records, fallbackState), fromCache, hasPendingWrites };
 }
 
-export function subscribeToCloud(db: Firestore, uid: string, onChange: (snapshot: CloudSnapshot) => void, onError: (error: Error) => void, fallbackState?: SoftState): () => void {
+export function subscribeToCloud(db: Firestore, uid: string, onChange: (snapshot: CloudSnapshot) => void, onError: (error: Error) => void, fallbackState?: () => SoftState): () => void {
   const records = new Map<CloudRecordKey, CloudRecord>();
   const metadata = new Map<CloudCollection, { fromCache: boolean; hasPendingWrites: boolean }>();
   const unsubscribers = CLOUD_COLLECTIONS.map((collectionName) => onSnapshot(
@@ -221,7 +221,7 @@ export function subscribeToCloud(db: Firestore, uid: string, onChange: (snapshot
       mergeRecordMaps(records, readFirestoreRecords(collectionName, snapshot.docs));
       metadata.set(collectionName, { fromCache: snapshot.metadata.fromCache, hasPendingWrites: snapshot.metadata.hasPendingWrites });
       if (metadata.size < CLOUD_COLLECTIONS.length) return;
-      onChange({ records: cloneRecordMap(records), state: recordsToState(records, fallbackState), fromCache: [...metadata.values()].some((item) => item.fromCache), hasPendingWrites: [...metadata.values()].some((item) => item.hasPendingWrites) });
+      onChange({ records: cloneRecordMap(records), state: recordsToState(records, fallbackState?.()), fromCache: [...metadata.values()].some((item) => item.fromCache), hasPendingWrites: [...metadata.values()].some((item) => item.hasPendingWrites) });
     },
     (error) => onError(error instanceof Error ? error : new Error("Firestore listener failed."))
   ));
@@ -235,14 +235,33 @@ function recordChanged(previous: CloudRecord | undefined, next: CloudRecord): bo
 
 export async function writeCloudRecords(db: Firestore, uid: string, nextRecords: CloudRecordMap, previousRecords: CloudRecordMap = new Map()): Promise<void> {
   const changed = [...nextRecords.values()].filter((record) => recordChanged(previousRecords.get(recordKey(record.collection, record.id)), record));
+  const commits: Promise<void>[] = [];
   for (let index = 0; index < changed.length; index += 450) {
     const batch = writeBatch(db);
     changed.slice(index, index + 450).forEach((record) => {
       const reference = doc(db, "users", uid, record.collection, record.id);
       batch.set(reference, { ...record.envelope, updatedAt: serverTimestamp() });
     });
-    await batch.commit();
+    commits.push(batch.commit());
   }
+  await Promise.all(commits);
+}
+
+export async function createCloudChallenge(db: Firestore, uid: string, settings: CloudRecord, previous?: CloudRecord): Promise<void> {
+  const reference = doc(db, "users", uid, settings.collection, settings.id);
+  await runTransaction(db, async (transaction) => {
+    const snapshot = await transaction.get(reference);
+    if (snapshot.exists()) {
+      const current = snapshot.data();
+      const baseline = previous?.envelope;
+      if (!baseline || current.deleted !== baseline.deleted || current.clientUpdatedAt !== baseline.clientUpdatedAt || current.clientId !== baseline.clientId || stableSerialize(current.payload) !== stableSerialize(baseline.payload)) {
+        throw new Error("The cloud challenge changed during setup.");
+      }
+    } else if (previous) {
+      throw new Error("The cloud challenge changed during setup.");
+    }
+    transaction.set(reference, { ...settings.envelope, updatedAt: serverTimestamp() });
+  });
 }
 
 export async function deleteCloudRecords(db: Firestore, uid: string): Promise<void> {
@@ -300,20 +319,18 @@ export function mergeSoftStates(local: SoftState, cloud: SoftState): SoftState {
 
 export function hasMeaningfulLocalState(state: SoftState): boolean {
   const initial = createInitialState();
-  return state.settings.active || stableSerialize(state.settings) !== stableSerialize(initial.settings) || state.recipes.some((recipe) => !seedRecipes.some((seed) => seed.id === recipe.id)) || state.batches.length > 0 || state.assignments.length > 0 || state.photos.length > 0 || Object.keys(state.logs).length > 0 || Object.keys(state.groceryStatus).length > 0 || state.manualGroceries.length > 0 || state.recipes.some((recipe) => recipe.favorite !== (seedRecipes.find((seed) => seed.id === recipe.id)?.favorite ?? false));
+  const { skipsEnabled: _skips, skipAllowance: _allowance, skipScope: _scope, restDay: _restDay, ...settings } = state.settings;
+  return settings.active || stableSerialize(settings) !== stableSerialize(initial.settings) || state.recipes.some((recipe) => !seedRecipes.some((seed) => seed.id === recipe.id)) || state.batches.length > 0 || state.assignments.length > 0 || state.photos.length > 0 || Object.keys(state.logs).length > 0 || Object.keys(state.groceryStatus).length > 0 || state.manualGroceries.length > 0 || state.recipes.some((recipe) => recipe.favorite !== (seedRecipes.find((seed) => seed.id === recipe.id)?.favorite ?? false));
 }
 
-export type CloudRestoreDecision = "unavailable" | "migration" | "cloud" | "empty" | "local";
+export type CloudRestoreDecision = "unavailable" | "migration" | "cloud" | "empty";
 
-export function decideCloudRestore(snapshot: CloudSnapshot, localState: SoftState, guestState: SoftState, intentionalSignIn: boolean, migrationCompleted: boolean): CloudRestoreDecision {
+export function decideCloudRestore(snapshot: CloudSnapshot, guestState: SoftState, offerGuestMigration: boolean, migrationCompleted: boolean): CloudRestoreDecision {
   if (isUnavailableCloudSnapshot(snapshot)) return "unavailable";
   const cloudExists = hasLiveCloudRecords(snapshot.records);
   if (cloudExists && !snapshot.state) return "unavailable";
-  if (intentionalSignIn && hasMeaningfulLocalState(guestState) && !migrationCompleted) return "migration";
-  if (cloudExists && snapshot.state) return "cloud";
-  if (!intentionalSignIn && hasMeaningfulLocalState(localState)) return "empty";
-  if (intentionalSignIn && hasMeaningfulLocalState(guestState)) return "empty";
-  return "local";
+  if (!snapshot.fromCache && !snapshot.hasPendingWrites && offerGuestMigration && !migrationCompleted && hasMeaningfulLocalState(guestState) && (!snapshot.state || !softStatesEqual(snapshot.state, guestState))) return "migration";
+  return snapshot.state ? "cloud" : "empty";
 }
 
 export function softStatesEqual(left: SoftState, right: SoftState): boolean {

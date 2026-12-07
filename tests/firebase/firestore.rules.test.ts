@@ -2,7 +2,9 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { assertFails, assertSucceeds, initializeTestEnvironment, type RulesTestEnvironment } from "@firebase/rules-unit-testing";
-import { deleteDoc, doc, getDoc, serverTimestamp, setDoc } from "firebase/firestore";
+import { deleteDoc, doc, getDoc, serverTimestamp, setDoc, type Firestore } from "firebase/firestore";
+import { createCloudChallenge, createCloudRecords, recordKey, recordsToState } from "@/lib/cloud-sync";
+import { createInitialState } from "@/lib/soft-challenge";
 
 let testEnv: RulesTestEnvironment;
 
@@ -63,5 +65,20 @@ rulesDescribe("Firestore user-scoped rules", () => {
     await assertSucceeds(setDoc(reference, validEnvelope));
     await assertFails(deleteDoc(doc(otherDb, "users", "owner-a", "meta", "settings")));
     await assertSucceeds(deleteDoc(reference));
+  });
+
+  it("stores holiday settings and refuses to replace a concurrently created challenge", async () => {
+    const ownerDb = testEnv.authenticatedContext("owner-a").firestore() as unknown as Firestore;
+    const state = createInitialState();
+    state.settings.active = true;
+    state.settings.startDate = "2026-12-01";
+    state.settings.holidayPeriods = [{ id: "holiday", startDate: "2026-12-24", endDate: "2026-12-26", targets: { movementMinutes: 15 } }];
+    const key = recordKey("meta", "settings");
+    const record = createCloudRecords(state, "owner-a", "test-client").get(key)!;
+    await createCloudChallenge(ownerDb, "owner-a", record);
+    const competing = { ...record, envelope: { ...record.envelope, clientId: "another-device", payload: { ...record.envelope.payload, holidayPeriods: [] } } };
+    await expect(createCloudChallenge(ownerDb, "owner-a", competing)).rejects.toThrow("changed during setup");
+    const saved = await getDoc(doc(ownerDb, "users", "owner-a", "meta", "settings"));
+    expect(recordsToState(new Map([[key, { ...record, envelope: { ...record.envelope, payload: saved.data()?.payload } }]]))?.settings.holidayPeriods).toEqual(state.settings.holidayPeriods);
   });
 });

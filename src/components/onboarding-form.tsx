@@ -25,7 +25,7 @@ function HabitIcon({ icon: Icon }: { icon: typeof Activity }) {
   return <span className="habit-icon"><Icon size={19} strokeWidth={1.8} /></span>;
 }
 
-export default function OnboardingForm({ settings, onStart }: { settings: ChallengeSettings; onStart: (settings: ChallengeSettings) => void }) {
+export default function OnboardingForm({ settings, onStart, onBack, authenticated }: { settings: ChallengeSettings; onStart: (settings: ChallengeSettings) => void; onBack: () => void; authenticated: boolean }) {
   const { t } = useLanguage();
   const [draft, setDraft] = useState<ChallengeSettings>({ ...settings, customHabits: settings.customHabits ?? [] });
   const [newHabitName, setNewHabitName] = useState("");
@@ -71,6 +71,7 @@ export default function OnboardingForm({ settings, onStart }: { settings: Challe
         <div className="eyebrow">{t("ELSŐ BEÁLLÍTÁS")}</div>
         <h2>{t("Állítsd be a 75 napos kihívásodat")}</h2>
         <p className="muted onboarding-intro">{t("A kihívás később is szerkeszthető a beállításokban.")}</p>
+        <button type="button" className="secondary-button" onClick={onBack}>{t(authenticated ? "Kijelentkezés" : "Vissza a bejelentkezési lehetőségekhez")}</button>
         <div className="form-grid single-field"><Field label="Kezdő dátum"><input data-testid="onboarding-start-date" type="date" value={draft.startDate} onChange={(event) => update("startDate", event.target.value)} /></Field></div><p className="field-help">{t("A kihívás a kezdőnap helyi naptári napján indul; nincs külön napszakos indítás.")}</p>
         <section className="setup-block onboarding-section">
           <div className="setup-section-heading"><div><div className="setup-label">{t("NAPI SZOKÁSOK")}</div><p>{t("Kapcsold be az alapokat, amelyek tényleg támogatnak.")}</p></div><span className="section-count">{Object.values(draft.habits).filter(Boolean).length} {t("kiválasztva")}</span></div>
@@ -86,7 +87,7 @@ export default function OnboardingForm({ settings, onStart }: { settings: Challe
           <label className="toggle-row picture-toggle"><input type="checkbox" checked={draft.includeDayOnePicture} onChange={(event) => update("includeDayOnePicture", event.target.checked)} /><span className="toggle" /><span><strong>{t("Induló kép az 1. napon")}</strong><small>{draft.includeDayOnePicture ? t("Első progress kép: az indulás napján.") : t("Az első kép a beállított időköz szerint esedékes.")}</small></span></label>
         </div>
         <p className="field-help rest-rule-copy">{t("Hetente egy teljes pihenőnapot tarthatsz, amikor egyik napi szokás teljesítése sem kötelező. A napot az adott héten bármikor kijelölheted.")}</p>
-        <div className="form-actions"><button data-testid="start-challenge" type="button" className="primary-button wide" onClick={() => onStart(draft)}>{t("Kihívás indítása")} <ArrowRight size={18} /></button><p>{t("Az adataid csak ezen az eszközön maradnak.")}</p></div>
+        <div className="form-actions"><button data-testid="start-challenge" type="button" className="primary-button wide" onClick={() => onStart(draft)}>{t("Kihívás indítása")} <ArrowRight size={18} /></button><p>{t(authenticated ? "A kihívás adatai ezen a Google-fiókon belül szinkronizálódnak." : "Az adataid csak ezen az eszközön maradnak.")}</p></div>
       </div>
     </div>
   </div>;

@@ -7,6 +7,7 @@ const STORE_NAME = "app-state";
 const STATE_KEY = "current";
 const STORAGE_KEY = "75-soft-state";
 const LEGACY_STORAGE_KEY = "75-soft-fallback";
+const ACCOUNT_KEY_PREFIX = "75-soft-account:";
 
 export type BrowserPersistenceBackend = "indexeddb" | "localStorage";
 
@@ -19,9 +20,10 @@ function parseState(value: unknown): SoftState | null {
   return parseSoftState(value);
 }
 
-function localStorageState(): SoftState | null {
+function localStorageState(uid?: string): SoftState | null {
   if (typeof window === "undefined") return null;
   const storage = window.localStorage;
+  if (uid) return parseState(storage.getItem(ACCOUNT_KEY_PREFIX + uid));
   return parseState(storage.getItem(STORAGE_KEY)) ?? parseState(storage.getItem(LEGACY_STORAGE_KEY));
 }
 
@@ -39,11 +41,11 @@ function openDatabase(indexedDb: IDBFactory): Promise<IDBDatabase> {
   });
 }
 
-async function readIndexedDb(indexedDb: IDBFactory): Promise<SoftState | null> {
+async function readIndexedDb(indexedDb: IDBFactory, key: string): Promise<SoftState | null> {
   const database = await openDatabase(indexedDb);
   return new Promise((resolve, reject) => {
     const transaction = database.transaction(STORE_NAME, "readonly");
-    const request = transaction.objectStore(STORE_NAME).get(STATE_KEY);
+    const request = transaction.objectStore(STORE_NAME).get(key);
     request.onerror = () => {
       database.close();
       reject(request.error ?? new Error("IndexedDB state could not be read."));
@@ -56,11 +58,11 @@ async function readIndexedDb(indexedDb: IDBFactory): Promise<SoftState | null> {
   });
 }
 
-async function writeIndexedDb(indexedDb: IDBFactory, serializedState: string): Promise<void> {
+async function writeIndexedDb(indexedDb: IDBFactory, serializedState: string, key: string): Promise<void> {
   const database = await openDatabase(indexedDb);
   return new Promise((resolve, reject) => {
     const transaction = database.transaction(STORE_NAME, "readwrite");
-    transaction.objectStore(STORE_NAME).put(serializedState, STATE_KEY);
+    transaction.objectStore(STORE_NAME).put(serializedState, key);
     transaction.oncomplete = () => {
       database.close();
       resolve();
@@ -89,35 +91,35 @@ function indexedDbAvailable(): IDBFactory | undefined {
   return typeof window !== "undefined" ? window.indexedDB : undefined;
 }
 
-export async function loadBrowserState(): Promise<BrowserStateResult> {
+export async function loadBrowserState(uid?: string): Promise<BrowserStateResult> {
   const indexedDb = indexedDbAvailable();
   if (indexedDb) {
     try {
-      const state = await readIndexedDb(indexedDb);
-      return { state: state ?? localStorageState(), backend: "indexeddb" };
+      const state = await readIndexedDb(indexedDb, uid ? ACCOUNT_KEY_PREFIX + uid : STATE_KEY);
+      return { state: state ?? localStorageState(uid), backend: "indexeddb" };
     } catch {}
   }
 
   if (typeof window === "undefined") throw new Error("Browser storage is unavailable outside the browser.");
   try {
-    return { state: localStorageState(), backend: "localStorage" };
+    return { state: localStorageState(uid), backend: "localStorage" };
   } catch {
     throw new Error("Browser storage is unavailable.");
   }
 }
 
-async function saveBrowserStateNow(serializedState: string): Promise<BrowserPersistenceBackend> {
+async function saveBrowserStateNow(serializedState: string, uid?: string): Promise<BrowserPersistenceBackend> {
   const indexedDb = indexedDbAvailable();
   if (indexedDb) {
     try {
-      await writeIndexedDb(indexedDb, serializedState);
+      await writeIndexedDb(indexedDb, serializedState, uid ? ACCOUNT_KEY_PREFIX + uid : STATE_KEY);
       return "indexeddb";
     } catch {}
   }
 
   if (typeof window === "undefined") throw new Error("Browser storage is unavailable outside the browser.");
   try {
-    window.localStorage.setItem(STORAGE_KEY, serializedState);
+    window.localStorage.setItem(uid ? ACCOUNT_KEY_PREFIX + uid : STORAGE_KEY, serializedState);
     return "localStorage";
   } catch {
     throw new Error("Browser storage is unavailable.");
@@ -126,9 +128,9 @@ async function saveBrowserStateNow(serializedState: string): Promise<BrowserPers
 
 let browserSaveQueue: Promise<void> = Promise.resolve();
 
-export function saveBrowserState(state: SoftState): Promise<BrowserPersistenceBackend> {
+export function saveBrowserState(state: SoftState, uid?: string): Promise<BrowserPersistenceBackend> {
   const serializedState = serializeSoftState(state);
-  const nextSave = browserSaveQueue.then(() => saveBrowserStateNow(serializedState));
+  const nextSave = browserSaveQueue.then(() => saveBrowserStateNow(serializedState, uid));
   browserSaveQueue = nextSave.then(() => undefined, () => undefined);
   return nextSave;
 }
@@ -145,5 +147,6 @@ export async function clearBrowserState(): Promise<void> {
   if (typeof window !== "undefined") {
     window.localStorage.removeItem(STORAGE_KEY);
     window.localStorage.removeItem(LEGACY_STORAGE_KEY);
+    Object.keys(window.localStorage).filter((key) => key.startsWith(ACCOUNT_KEY_PREFIX)).forEach((key) => window.localStorage.removeItem(key));
   }
 }
